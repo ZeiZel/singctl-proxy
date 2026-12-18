@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,12 +105,9 @@ type Executor struct {
 	ctrl      netext.Controller
 	ctrlBuilt bool
 
-	// sysProxy is the Executor's own sysproxy.Manager for the macOS
-	// system-proxy (PAC) toggle — see internal/sysproxy. Built lazily (same
-	// pattern as controller()); a freshly built Manager starts in the inert
-	// ModeOff config and touches no system state until SysProxySet/-Import is
-	// called (see internal/sysproxy's package doc SAFETY note — this Executor
-	// never calls those on its own either).
+	// Serialize PAC writes and the publication of a completed start. Never
+	// hold this lock across core.Start, which Stop must be able to interrupt.
+	proxyMu       sync.Mutex
 	sysProxy      *sysproxy.Manager
 	sysProxyBuilt bool
 
@@ -439,9 +437,14 @@ func (e *Executor) applyEffective(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	e.stopPoller()
-	e.stopWatchdog()
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
 	if old := e.manager(); old != nil {
+		if err := e.sysProxyMgr().Suspend(); err != nil {
+			return err
+		}
+		e.stopPoller()
+		e.stopWatchdog()
 		_ = old.Shutdown(ctx)
 	}
 	// Snapshot the tunables under cfgMu (never held across mgr work / mu).
@@ -768,16 +771,12 @@ func (e *Executor) EnableProxy(ctx context.Context) error {
 		if err := mgr.StopForwarder(ctx); err != nil { // VPN -> proxy
 			return err
 		}
-		e.startPoller()
-		e.startWatchdog()
-		return nil
+		return e.proxyStarted()
 	}
 	if err := mgr.StartProxy(ctx); err != nil { // off/suspended -> proxy (idempotent)
 		return err
 	}
-	e.startPoller()
-	e.startWatchdog()
-	return nil
+	return e.proxyStarted()
 }
 
 // EnableVPN starts VPN mode (proxy + forwarder), ensuring the proxy is up first.
@@ -798,22 +797,37 @@ func (e *Executor) EnableVPN(ctx context.Context) error {
 	if err := mgr.StartForwarder(ctx); err != nil {
 		return err
 	}
+	return e.proxyStarted()
+}
+
+func (e *Executor) proxyStarted() error {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	if !e.proxyRunning() {
+		return nil // Stop superseded this start.
+	}
 	e.startPoller()
 	e.startWatchdog()
-	return nil
+	return e.sysProxyMgr().Resume()
 }
 
 // Stop shuts everything down (back to OFF), keeping the loaded profile so the
 // user can re-enable a mode.
 func (e *Executor) Stop(ctx context.Context) error {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	// If macOS refuses to release our PAC, report the error while its
+	// destination is still alive. A subsequent Off request can safely retry.
+	if err := e.sysProxyMgr().Suspend(); err != nil {
+		return err
+	}
 	e.stopPoller()
 	e.stopWatchdog()
 	defer e.flushLog()
-	mgr := e.manager()
-	if mgr == nil {
-		return nil
+	if mgr := e.manager(); mgr != nil {
+		return mgr.Shutdown(ctx)
 	}
-	return mgr.Shutdown(ctx)
+	return nil
 }
 
 // startPoller launches the Clash API poller (idempotent; no-op when the Clash
@@ -1205,7 +1219,11 @@ func (e *Executor) runMode() notify.RunMode {
 // routing a process through them).
 func (e *Executor) proxyRunning() bool {
 	m := e.manager()
-	return m != nil && m.State() != runtime.StateStopped
+	if m == nil {
+		return false
+	}
+	state := m.State()
+	return state == runtime.StateProxyOnly || state == runtime.StateVPN
 }
 
 // procRouter lazily builds the platform per-PID router, pinned to the proxy's
@@ -1281,12 +1299,18 @@ func (e *Executor) SetSysProxySaver(fn func([]byte) error) {
 	e.saveSysproxy = fn
 }
 
-// persistSysProxy saves mgr's just-applied config via the registered saver
+// finishSysProxyUpdate retries a deferred activation before saving new rules
+// via the registered saver
 // (a no-op if none was registered, e.g. no resolvable config directory). A
 // save failure is returned to the caller (typically SYSPROXY-SET/-IMPORT)
 // exactly like SetAutostartMode's save failure is — it never undoes the
 // in-memory Apply/Import that already succeeded.
-func (e *Executor) persistSysProxy(mgr *sysproxy.Manager) error {
+func (e *Executor) finishSysProxyUpdate(mgr *sysproxy.Manager) error {
+	if e.proxyRunning() {
+		if err := mgr.Resume(); err != nil {
+			return err
+		}
+	}
 	e.cfgMu.Lock()
 	save := e.saveSysproxy
 	e.cfgMu.Unlock()
@@ -1294,6 +1318,16 @@ func (e *Executor) persistSysProxy(mgr *sysproxy.Manager) error {
 		return nil
 	}
 	return save(mgr.ConfigINI())
+}
+
+// proxyForUpdate runs under proxyMu. Offline rule changes must not install
+// a PAC or start a PAC server until the proxy listeners are ready.
+func (e *Executor) proxyForUpdate() (*sysproxy.Manager, error) {
+	mgr := e.sysProxyMgr()
+	if !e.proxyRunning() {
+		return mgr, mgr.Suspend()
+	}
+	return mgr, nil
 }
 
 // SysProxySet applies cfg as the system-proxy configuration. Requires root
@@ -1304,11 +1338,16 @@ func (e *Executor) persistSysProxy(mgr *sysproxy.Manager) error {
 // restart — including cfg.Mode == sysproxy.ModeOff, so a user who explicitly
 // turns the proxy off does not have it switched back on at the next restore.
 func (e *Executor) SysProxySet(cfg sysproxy.Config) error {
-	mgr := e.sysProxyMgr()
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	mgr, err := e.proxyForUpdate()
+	if err != nil {
+		return err
+	}
 	if err := mgr.Apply(cfg); err != nil {
 		return err
 	}
-	return e.persistSysProxy(mgr)
+	return e.finishSysProxyUpdate(mgr)
 }
 
 // RestoreSysProxyConfig restores a previously persisted sysproxy config (the
@@ -1321,6 +1360,8 @@ func (e *Executor) SysProxySet(cfg sysproxy.Config) error {
 // warning and continues starting up regardless (F1b item 3), the same rule
 // F2 item 3 applies to the autostart mode.
 func (e *Executor) RestoreSysProxyConfig(data []byte) error {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return nil
 	}
@@ -1328,7 +1369,11 @@ func (e *Executor) RestoreSysProxyConfig(data []byte) error {
 	if err != nil {
 		return fmt.Errorf("parse persisted system-proxy config: %w", err)
 	}
-	return e.sysProxyMgr().Restore(cfg)
+	mgr, err := e.proxyForUpdate()
+	if err != nil {
+		return err
+	}
+	return mgr.Restore(cfg)
 }
 
 // SysProxyConfig returns the currently-applied (or default) system-proxy
@@ -1355,13 +1400,18 @@ func (e *Executor) SysProxyConfigINI() []byte {
 // a plain newline-separated domain list (see sysproxy.DecodeImport).
 //
 // A successful Import is persisted exactly like a successful SysProxySet
-// (F1b item 1) — see persistSysProxy.
+// (F1b item 1) — see finishSysProxyUpdate.
 func (e *Executor) SysProxyImport(data []byte) error {
-	mgr := e.sysProxyMgr()
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	mgr, err := e.proxyForUpdate()
+	if err != nil {
+		return err
+	}
 	if err := mgr.Import(data); err != nil {
 		return err
 	}
-	return e.persistSysProxy(mgr)
+	return e.finishSysProxyUpdate(mgr)
 }
 
 // SysProxyReclaimPort removes singctl's own legacy PAC LaunchAgent that may
@@ -2112,7 +2162,10 @@ func randomHex() string {
 // enabled — the next startup's RecomputeAppTargets restores them from the
 // store (see NewExecutor/RecomputeAppTargets).
 func (e *Executor) Shutdown(ctx context.Context) error {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
 	e.stopPoller()
+	e.stopWatchdog()
 	e.cfgMu.Lock()
 	if e.router != nil {
 		_ = e.router.Cleanup()
@@ -2127,10 +2180,11 @@ func (e *Executor) Shutdown(ctx context.Context) error {
 	if ctrlBuilt && ctrl != nil {
 		_ = ctrl.SetTargets(nil)
 	}
+	proxyErr := e.sysProxyMgr().Suspend()
 	if m := e.manager(); m != nil {
-		return m.Shutdown(ctx)
+		return errors.Join(proxyErr, m.Shutdown(ctx))
 	}
-	return nil
+	return proxyErr
 }
 
 func (e *Executor) manager() *runtime.Manager {
