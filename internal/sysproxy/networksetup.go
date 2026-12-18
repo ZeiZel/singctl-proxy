@@ -24,16 +24,14 @@ type State struct {
 // decision-making — is exercised in tests against a fake implementation, with
 // no `networksetup` binary, no macOS, and no root required.
 type NetworkSetup interface {
-	// SetAutoProxyURL points service's Automatic Proxy Configuration at url
-	// and turns it on. Implementations also turn OFF the manual web/secure
-	// web proxy state first (mirrors `make proxy-on`/`proxy-pac`: PAC and the
-	// manual proxy fields must not overlap), though Manager.Apply calls
-	// DisableWebProxy explicitly too, so this is belt-and-suspenders.
+	// SetAutoProxyURL sets the automatic proxy URL and enables it.
 	SetAutoProxyURL(service, url string) error
 	// DisableAutoProxy turns off service's Automatic Proxy Configuration.
 	DisableAutoProxy(service string) error
 	// DisableWebProxy turns off service's manual web AND secure web proxy.
 	DisableWebProxy(service string) error
+	// SetWebProxyStates restores the switches without changing server addresses or credentials.
+	SetWebProxyStates(service string, web, secure bool) error
 	// SetBypassDomains sets service's Bypass Proxy Settings for These Hosts &
 	// Domains list (`-setproxybypassdomains`) — a system-level mechanism
 	// separate from (and belt-and-suspenders on top of) the PAC's own DIRECT

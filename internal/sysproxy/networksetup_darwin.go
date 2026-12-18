@@ -48,15 +48,20 @@ func (d darwinNetworkSetup) DisableAutoProxy(service string) error {
 	return err
 }
 
-// DisableWebProxy mirrors `networksetup -setwebproxystate <service> off` and
-// `-setsecurewebproxystate <service> off` (proxy-off/proxy-on/proxy-pac all
-// clear both HTTP and HTTPS manual proxy state together).
 func (d darwinNetworkSetup) DisableWebProxy(service string) error {
-	if _, err := d.run("-setwebproxystate", service, "off"); err != nil {
+	return d.SetWebProxyStates(service, false, false)
+}
+
+func (d darwinNetworkSetup) SetWebProxyStates(service string, web, secure bool) error {
+	toggle := func(option string, enabled bool) error {
+		value := "off"
+		if enabled {
+			value = "on"
+		}
+		_, err := d.run(option, service, value)
 		return err
 	}
-	_, err := d.run("-setsecurewebproxystate", service, "off")
-	return err
+	return errors.Join(toggle("-setwebproxystate", web), toggle("-setsecurewebproxystate", secure))
 }
 
 // SetBypassDomains mirrors `networksetup -setproxybypassdomains <service>
@@ -99,6 +104,9 @@ func (d darwinNetworkSetup) Status(service string) (State, error) {
 	}
 	st.AutoProxyEnabled = strings.EqualFold(statusField(out, "Enabled"), "Yes")
 	st.AutoProxyURL = statusField(out, "URL")
+	if st.AutoProxyURL == "(null)" {
+		st.AutoProxyURL = ""
+	}
 
 	out, err = d.run("-getproxybypassdomains", service)
 	if err != nil {

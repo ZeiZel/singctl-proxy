@@ -27,25 +27,17 @@
 //     packaging/macos/proxy-domains.txt is, and what a user will paste) are
 //     still accepted on import — see DecodeImport.
 //
-//   - System application (manager.go, networksetup.go,
-//     networksetup_darwin.go): Manager applies a Config against an injected
-//     NetworkSetup port, which the real darwin adapter backs with
-//     `networksetup(8)` — including `-setproxybypassdomains` (set AND read)
-//     and `-getsecurewebproxy`, both previously missing. The injection keeps
-//     everything else in this package unit-testable with no `networksetup`
-//     binary, no macOS, and no root on the test-running machine.
+//   - System application: the macOS daemon reads proxy settings with
+//     networksetup and writes just the Proxies dictionary using
+//     SystemConfiguration. Reapplying all network preferences would also
+//     replace temporary DNS set by another VPN. Non-cgo builds retain the
+//     networksetup command adapter.
 //
 //   - PAC server (pacserver.go): a tiny in-process localhost HTTP server
 //     replacing the Makefile's separate LaunchAgent.
 //
-// SAFETY: this package never changes the system proxy on its own. There are
-// no timers, no file watchers, no init-time side effects — Manager.Apply and
-// Manager.Import only touch `networksetup` state when a caller explicitly
-// invokes them (in practice: the daemon's SYSPROXY-SET / SYSPROXY-IMPORT
-// control commands, themselves only reachable from an explicit user action in
-// the GUI). A freshly constructed Manager starts in Config.Mode == ModeOff
-// and has not run a single `networksetup` command. Manager.Apply also
-// validates the whole Config before touching any system state at all — an
-// invalid Config (bad mode, bad CIDR, ...) is rejected atomically, never
-// half-applied.
+// A fresh Manager is inert. Restore stages saved rules while stopped and
+// may release a verified stale fixed-port PAC. Resume installs the PAC only
+// after the local proxy starts. Suspend restores the pre-activation settings
+// without forgetting the rules. No background process watches preferences.
 package sysproxy

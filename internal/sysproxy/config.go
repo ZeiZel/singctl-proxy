@@ -14,9 +14,8 @@ import (
 type Mode string
 
 const (
-	// ModeOff disables both the manual web proxy and the PAC-driven automatic
-	// proxy on the configured network service, and clears the bypass-domain
-	// list. It is the safe, inert default — see the package doc.
+	// ModeOff releases settings owned by singctl and restores their prior
+	// values. It is inert if no PAC has been applied.
 	ModeOff Mode = "off"
 	// ModeExclude proxies EVERYTHING except what Direct matches (plus, when
 	// BypassPlainHostnames is set, bare/simple hostnames) — UNLESS a host
@@ -77,7 +76,7 @@ type Config struct {
 	Port int    `yaml:"port" json:"port"`
 	// Service is the macOS network service the toggle applies to (see
 	// `networksetup -listallnetworkservices`), e.g. "Wi-Fi". Required in
-	// every mode — ModeOff still needs to know which service to disable on.
+	// every mode. Release always targets the previously managed service.
 	Service string `yaml:"service" json:"service"`
 	// PACPort is the localhost port the generated PAC is served from. Ignored
 	// in ModeOff. 0 means "let the OS assign an ephemeral port" — the actual

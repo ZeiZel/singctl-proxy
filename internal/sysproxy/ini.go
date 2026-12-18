@@ -66,9 +66,8 @@ import (
 // mode = include proxies ONLY [proxy] (subdomains included); [direct] and
 // bypass_plain_hostnames are not consulted at all in this mode. mode =
 // exclude proxies everything except [direct] (and, if enabled,
-// bypass_plain_hostnames), overridden by [proxy]. mode = off disables the
-// PAC and the manual proxy, and clears the bypass-domain list — see
-// Manager.Apply.
+// bypass_plain_hostnames), overridden by [proxy]. mode = off restores the
+// settings in effect before singctl took over the service.
 //
 // Importing a full INI file REPLACES Direct entirely (see
 // Config.ApplyImport) — DefaultConfig's DefaultDirectRules only apply until
