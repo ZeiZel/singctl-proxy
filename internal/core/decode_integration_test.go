@@ -74,6 +74,22 @@ func startInstance(t *testing.T, data []byte) {
 	_ = inst.Close()
 }
 
+func TestDecodeOptions_GRPCMaxTransports(t *testing.T) {
+	p, err := integrationReg.Parse("vless://00000000-0000-0000-0000-000000000001@example.org:443?type=grpc&security=tls&grpcMaxTransports=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := singbox.GenerateProxyConfigOpts(integrationReg, []protocol.Profile{p}, singbox.ProxyOpts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := singbox.MarshalIndented(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decodeOptions(t, data)
+}
+
 func TestDecodeOptions_GeneratedConfigsAreValidSingbox(t *testing.T) {
 	p, err := integrationReg.Parse("vless://4ce58870-27d3-489b-87a0-3109db4fb919@193.188.22.147:443?type=grpc&security=reality&pbk=MLWbCmCus3crtCxy2QAuO1zp74nbDE1zMvO1azp-F0k&sid=4d04&sni=cursor.com&fp=chrome#t")
 	if err != nil {

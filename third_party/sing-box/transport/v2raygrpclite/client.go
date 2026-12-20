@@ -30,20 +30,14 @@ var defaultClientHeader = http.Header{
 
 const responseHeaderTimeout = 30 * time.Second
 
-// Each transport owns an independent HTTP/2 connection pool. A stalled TCP
-// connection then affects only a subset of concurrent tunnels.
-const transportCount = 4
-
-type clientTransport struct {
-	transport *http2.Transport
-	active    int
-}
+var errHeaderTimeout = E.New("gRPC response header timeout")
 
 type Client struct {
 	ctx        context.Context
 	serverAddr M.Socksaddr
 	mu         sync.Mutex
-	transports [transportCount]clientTransport
+	transports []clientTransport
+	dialTLS    func(context.Context, string, string, *tls.STDConfig) (net.Conn, error)
 	options    option.V2RayGRPCOptions
 	url        *url.URL
 	host       string
@@ -68,9 +62,8 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		},
 		host: host,
 	}
-	var dialTLS func(context.Context, string, string, *tls.STDConfig) (net.Conn, error)
 	if tlsConfig == nil {
-		dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
 		}
 	} else {
@@ -78,55 +71,55 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
 			return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
 		}
 	}
-	for i := range client.transports {
-		client.transports[i].transport = &http2.Transport{
-			DialTLSContext:     dialTLS,
-			ReadIdleTimeout:    time.Duration(options.IdleTimeout),
-			PingTimeout:        time.Duration(options.PingTimeout),
-			DisableCompression: true,
-			IdleConnTimeout:    90 * time.Second,
-		}
-	}
-
+	client.transports = client.newTransports()
 	return client
 }
 
-// Prefer the first minimum so sequential requests keep reusing one connection.
-// Count pending requests too, before their RoundTrip goroutines start.
-func (c *Client) acquire() (*http2.Transport, func()) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	slot := &c.transports[0]
-	for i := 1; i < len(c.transports); i++ {
-		if c.transports[i].active < slot.active {
-			slot = &c.transports[i]
-		}
+func (c *Client) newTransports() []clientTransport {
+	limit := int(c.options.MaxTransports)
+	if limit < 1 || limit > maxTransports {
+		limit = 1
 	}
-	slot.active++
-	return slot.transport, sync.OnceFunc(func() {
-		c.mu.Lock()
-		slot.active--
-		c.mu.Unlock()
-	})
+	slots := make([]clientTransport, limit)
+	for i := range slots {
+		transport := &http2.Transport{
+			DialTLSContext:     c.dialTLS,
+			ReadIdleTimeout:    time.Duration(c.options.IdleTimeout),
+			PingTimeout:        time.Duration(c.options.PingTimeout),
+			DisableCompression: true,
+		}
+		if limit > 1 {
+			transport.IdleConnTimeout = transportIdleTimeout
+			// Let HTTP/2 retire unresponsive connections even on quiet streams.
+			if transport.ReadIdleTimeout == 0 {
+				transport.ReadIdleTimeout = 30 * time.Second
+			}
+		}
+		slots[i].transport = transport
+	}
+
+	return slots
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	pipeInReader, pipeInWriter := io.Pipe()
-	requestCtx, cancelRequest := context.WithCancel(ctx)
-	transport, release := c.acquire()
+	requestCtx, cancelRequest := context.WithCancelCause(ctx)
+	slot, release := c.acquire()
 	// Parent cancellation can precede Close. Release synchronously on Close
 	// as well, so a subsequent dial sees the slot as available immediately.
 	stop := context.AfterFunc(requestCtx, release)
 	cancel := func() {
 		stop()
-		cancelRequest()
+		cancelRequest(nil)
 		release()
 	}
-	headerTimer := time.AfterFunc(responseHeaderTimeout, cancel)
+	headerTimer := time.AfterFunc(responseHeaderTimeout, func() {
+		cancelRequest(errHeaderTimeout)
+	})
 	request := &http.Request{
 		Method: http.MethodPost,
 		Body:   pipeInReader,
@@ -137,8 +130,13 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	request = request.WithContext(requestCtx)
 	conn := newLateGunConn(pipeInWriter, pipeInReader, cancel)
 	go func() {
-		response, err := transport.RoundTrip(request)
+		response, err := slot.transport.RoundTrip(request)
 		headerTimer.Stop()
+		// A caller closing a stream or reaching its own deadline says
+		// nothing about the health of the upstream connection.
+		if cause := context.Cause(requestCtx); cause == nil || cause == errHeaderTimeout {
+			c.record(slot, cause == nil && err == nil && response.StatusCode == http.StatusOK)
+		}
 		if err != nil {
 			_ = pipeInReader.CloseWithError(err)
 			conn.setup(nil, err)
@@ -157,8 +155,14 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) Close() error {
-	for i := range c.transports {
-		v2rayhttp.ResetTransport(c.transports[i].transport)
+	// Network resets reuse the client. Late releases and errors from the
+	// previous network must not modify the new pool's health or counters.
+	c.mu.Lock()
+	previous := c.transports
+	c.transports = c.newTransports()
+	c.mu.Unlock()
+	for i := range previous {
+		v2rayhttp.ResetTransport(previous[i].transport)
 	}
 	return nil
 }

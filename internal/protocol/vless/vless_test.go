@@ -48,6 +48,29 @@ func assertMatchesGoldenOutbound(t *testing.T, node any, goldenPath string, inde
 
 const uuid = "4ce58870-27d3-489b-87a0-3109db4fb919"
 
+func TestGRPCMaxTransports(t *testing.T) {
+	const base = "vless://" + uuid + "@example.org:443?type=grpc"
+	for _, value := range []string{"1", "2", "4"} {
+		p := mustParse(t, base+"&grpcMaxTransports="+value)
+		data, err := json.Marshal(buildTransport(p.Params.(Params).Transport))
+		if err != nil || !bytes.Contains(data, []byte(`"max_transports":`+value)) {
+			t.Errorf("limit %s missing from %s (err %v)", value, data, err)
+		}
+	}
+	for _, invalid := range []string{"", "0", "-1", "5", "256", "2.5", "many", "1&grpcMaxTransports=2"} {
+		if _, err := New().Parse(base + "&grpcMaxTransports=" + invalid); err == nil {
+			t.Errorf("accepted grpcMaxTransports=%q", invalid)
+		}
+	}
+	for _, link := range []string{base, "vless://" + uuid + "@example.org:443?type=ws&grpcMaxTransports=2"} {
+		p := mustParse(t, link)
+		data, err := json.Marshal(buildTransport(p.Params.(Params).Transport))
+		if err != nil || bytes.Contains(data, []byte("max_transports")) {
+			t.Errorf("unexpected config %s (err %v)", data, err)
+		}
+	}
+}
+
 func mustParse(t *testing.T, link string) protocol.Profile {
 	t.Helper()
 	p, err := New().Parse(link)

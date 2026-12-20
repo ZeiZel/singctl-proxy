@@ -86,6 +86,7 @@ type V2RayWebsocketOptions struct {
 type V2RayQUICOptions struct{}
 
 type V2RayGRPCOptions struct {
+	MaxTransports       uint8              `json:"max_transports,omitempty"`
 	ServiceName         string             `json:"service_name,omitempty"`
 	IdleTimeout         badoption.Duration `json:"idle_timeout,omitempty"`
 	PingTimeout         badoption.Duration `json:"ping_timeout,omitempty"`
