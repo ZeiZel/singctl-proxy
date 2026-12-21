@@ -121,14 +121,18 @@ func TestRestoreWhileStoppedDefersPACUntilListenersStart(t *testing.T) {
 	if err := e.RestoreSysProxyConfig(cfg.INI()); err != nil {
 		t.Fatal(err)
 	}
-	if n.state.AutoProxyURL != "" || e.SysProxyStatus().PACServerUp || len(n.state.BypassDomains) > 0 {
-		t.Fatalf("startup wrote proxy settings before listeners started: %+v", n.state)
+	stopped := e.SysProxyStatus()
+	if n.state.AutoProxyURL != "" || stopped.PACServerUp || len(n.state.BypassDomains) > 0 ||
+		stopped.Mode != sysproxy.ModeOff || stopped.SavedMode != sysproxy.ModeExclude || stopped.PACURL != "" {
+		t.Fatalf("startup wrote proxy settings before listeners started: %+v status=%+v", n.state, stopped)
 	}
 	if err := e.SysProxyImport([]byte("test.example\n")); err != nil {
 		t.Fatal(err)
 	}
-	if n.state.AutoProxyURL != "" || e.SysProxyStatus().PACServerUp {
-		t.Fatalf("import while stopped activated PAC: %+v", n.state)
+	stopped = e.SysProxyStatus()
+	if n.state.AutoProxyURL != "" || stopped.PACServerUp ||
+		stopped.Mode != sysproxy.ModeOff || stopped.SavedMode != sysproxy.ModeExclude || stopped.PACURL != "" {
+		t.Fatalf("import while stopped activated PAC: %+v status=%+v", n.state, stopped)
 	}
 	if err := e.LoadLink(ctx, validLink); err != nil {
 		t.Fatal(err)

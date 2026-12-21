@@ -68,6 +68,18 @@ struct ControlClientFixture {
         })
         let ready = await DaemonLauncher.isReady(b, client: refused)
         precondition(!ready)
+
+        let pausedStatus = try JSONDecoder().decode(SysProxyStatus.self, from: Data(
+            #"{"mode":"off","saved_mode":"exclude","service":"Wi-Fi","pac_server_up":false,"domain_count":0}"#.utf8))
+        precondition(pausedStatus.mode == "off" && pausedStatus.savedMode == "exclude")
+        precondition(pausedStatus.desiredMode == "exclude" && pausedStatus.isDeferredActivation)
+        precondition(pausedStatus.pacURL.isEmpty && !pausedStatus.pacServerUp)
+
+        let legacyStatus = try JSONDecoder().decode(SysProxyStatus.self, from: Data(
+            #"{"mode":"include","service":"Wi-Fi","pac_server_up":true,"pac_url":"http://127.0.0.1:49152/proxy.pac","domain_count":2}"#.utf8))
+        precondition(legacyStatus.mode == "include" && legacyStatus.savedMode == "include")
+        precondition(legacyStatus.desiredMode == "include" && !legacyStatus.isDeferredActivation)
+
         print("ControlClient fixture passed")
     }
 }

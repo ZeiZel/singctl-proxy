@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -14,6 +15,9 @@ import (
 // returns.
 type Status struct {
 	Mode Mode `json:"mode"`
+	// SavedMode is the configured/desired mode even while the proxy is
+	// stopped (Mode reports ModeOff with no PAC until Resume applies it).
+	SavedMode Mode `json:"saved_mode"`
 	// Service is the macOS network service the current config targets.
 	Service string `json:"service"`
 	// PACURL is the localhost URL the PAC is served from, "" in ModeOff or
@@ -89,7 +93,7 @@ func (m *Manager) Status() Status {
 	defer m.mu.Unlock()
 	cfg := m.cfg
 	if m.paused || cfg.Mode == ModeOff {
-		return Status{Mode: ModeOff, Service: cfg.Service}
+		return Status{Mode: ModeOff, SavedMode: cfg.Mode, Service: cfg.Service}
 	}
 	count := len(normalizeDomains(cfg.Proxy))
 	if cfg.Mode == ModeExclude {
@@ -97,6 +101,7 @@ func (m *Manager) Status() Status {
 	}
 	return Status{
 		Mode:        cfg.Mode,
+		SavedMode:   cfg.Mode,
 		Service:     cfg.Service,
 		PACURL:      m.server.url(),
 		PACServerUp: m.server.answers(),
@@ -309,8 +314,8 @@ func (m *Manager) Resume() error {
 }
 
 // Restore loads the persisted rules on daemon startup. A persisted ModeOff
-// is inert. Until the proxy starts, only clean up a stale pinned PAC left
-// behind by an older singctl. Never guess which ephemeral port was ours.
+// is inert. Until the proxy starts, clean up a stale PAC left behind by an
+// older singctl using only conservative, reversible evidence.
 func (m *Manager) Restore(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -326,31 +331,84 @@ func (m *Manager) Restore(cfg Config) error {
 		m.released = nil
 		return m.cleanupStalePAC(cfg)
 	}
+	if err := m.cleanupStalePAC(cfg); err != nil {
+		return err
+	}
 	return m.applyLocked(cfg)
 }
 
-// Older versions kept the PAC enabled after stopping the proxy. The saved
-// port, exact PAC path and exclusion list must all agree. A live listener
-// or an ambiguous connection error means we cannot claim the endpoint.
+const (
+	legacyPACPath = "/proxy.pac"
+	// RFC 6335 dynamic (ephemeral) port range; macOS allocates PACPort=0
+	// listeners from this high range.
+	legacyEphemeralPACPortMin = 49152
+	legacyPACDialTimeout      = 250 * time.Millisecond
+)
+
+// dialPACProbe is a variable so tests can exercise ambiguous connection
+// failures without touching real network configuration.
+var dialPACProbe = func(addr string) (net.Conn, error) {
+	return net.DialTimeout("tcp", addr, legacyPACDialTimeout)
+}
+
+// legacyEphemeralPACAddress accepts only the canonical URL emitted by singctl's
+// in-process PAC server on an OS-assigned high port. Alternate loopback
+// spellings, userinfo, queries, fragments, other paths, leading zeroes and
+// ordinary/fixed ports all remain unowned.
+func legacyEphemeralPACAddress(rawURL string) (string, bool) {
+	const prefix = "http://127.0.0.1:"
+	if !strings.HasPrefix(rawURL, prefix) || !strings.HasSuffix(rawURL, legacyPACPath) {
+		return "", false
+	}
+	portText := rawURL[len(prefix) : len(rawURL)-len(legacyPACPath)]
+	if portText == "" || portText[0] == '0' {
+		return "", false
+	}
+	port := 0
+	for i := 0; i < len(portText); i++ {
+		if portText[i] < '0' || portText[i] > '9' {
+			return "", false
+		}
+		port = port*10 + int(portText[i]-'0')
+		if port > 65535 {
+			return "", false
+		}
+	}
+	if port < legacyEphemeralPACPortMin {
+		return "", false
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), true
+}
+
+func pacEndpointRefused(addr string) bool {
+	conn, err := dialPACProbe(addr)
+	if err == nil {
+		conn.Close()
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+// Older versions kept the PAC enabled after stopping the proxy. A live
+// listener or an ambiguous connection error means we cannot claim the
+// endpoint.
 func (m *Manager) cleanupStalePAC(cfg Config) error {
-	if cfg.PACPort == 0 {
+	if cfg.Mode == ModeOff {
 		return nil
+	}
+	if cfg.PACPort == 0 {
+		return m.cleanupLegacyEphemeralPAC(cfg)
 	}
 	current, err := m.ns.Status(cfg.Service)
 	if err != nil {
 		return err
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", cfg.PACPort)
-	if !current.AutoProxyEnabled || current.AutoProxyURL != "http://"+addr+"/proxy.pac" ||
+	if !current.AutoProxyEnabled || current.AutoProxyURL != "http://"+addr+legacyPACPath ||
 		!slices.Equal(current.BypassDomains, bypassDomainsFor(cfg.Direct)) {
 		return nil
 	}
-	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
-	if err == nil {
-		conn.Close()
-		return nil
-	}
-	if !errors.Is(err, syscall.ECONNREFUSED) {
+	if !pacEndpointRefused(addr) {
 		return nil
 	}
 	if writer, ok := m.ns.(proxyStateWriter); ok {
@@ -366,6 +424,39 @@ func (m *Manager) cleanupStalePAC(cfg Config) error {
 		return m.ns.SetBypassDomains(cfg.Service, nil)
 	}
 	return nil
+}
+
+// cleanupLegacyEphemeralPAC migrates the dead URL left by 1.16.2's default
+// PACPort=0 run. The URL has no ownership marker, so every signal must agree:
+// canonical loopback URL/path on a high port, enabled auto config with no
+// manual web proxy, a nonempty bypass list exactly matching the saved rules,
+// and a connection attempt that fails specifically with ECONNREFUSED. Even
+// then ownership is an inference: another local process could have left the
+// same URL, path, bypass list and closed high port. Any ambiguity leaves the
+// settings untouched. When it does match, only the enable switch is turned
+// off; the exact URL and bypass list stay in place (disabled) for
+// reversibility and so Off preserves them.
+func (m *Manager) cleanupLegacyEphemeralPAC(cfg Config) error {
+	current, err := m.ns.Status(cfg.Service)
+	if err != nil {
+		return err
+	}
+	if !current.AutoProxyEnabled || current.WebProxyEnabled || current.SecureWebProxyEnabled {
+		return nil
+	}
+	savedBypass := bypassDomainsFor(cfg.Direct)
+	if len(savedBypass) == 0 || !slices.Equal(current.BypassDomains, savedBypass) {
+		return nil
+	}
+	addr, ok := legacyEphemeralPACAddress(current.AutoProxyURL)
+	if !ok || !pacEndpointRefused(addr) {
+		return nil
+	}
+	if writer, ok := m.ns.(proxyStateWriter); ok {
+		current.AutoProxyEnabled = false
+		return writer.SetProxyState(cfg.Service, current)
+	}
+	return m.ns.DisableAutoProxy(cfg.Service)
 }
 
 // Import decodes a SYSPROXY-IMPORT payload (see DecodeImport: an INI Config,

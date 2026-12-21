@@ -48,8 +48,9 @@ struct SysProxyScreen: View {
         SegmentedOption("include", "Include"),
     ]
     /// Deliberately NOT bound straight to `status.mode` — see the file-level
-    /// safety note. Seeded from `status.mode` once `loadStatus()` returns, and
-    /// re-seeded after a successful apply.
+    /// safety note. Seeded from `status.desiredMode` (the saved mode even while
+    /// the proxy is stopped) once `loadStatus()` returns, and re-seeded after a
+    /// successful apply.
     @State private var selectedMode = "off"
     @State private var isApplyingMode = false
     @State private var applyError: String?
@@ -131,6 +132,14 @@ struct SysProxyScreen: View {
         Card(title: "Mode") {
             VStack(alignment: .leading, spacing: Spacing.md) {
                 SegmentedControl(options: modeOptions, selection: $selectedMode, disabled: isApplyingMode)
+                if status.isDeferredActivation {
+                    Text(
+                        "The proxy is stopped. The saved mode (\(Self.modeLabel(status.desiredMode))) " +
+                        "will be applied automatically when the proxy starts."
+                    )
+                    .font(.appSecondary)
+                    .foregroundStyle(Color.sTextDim)
+                }
                 Text(
                     "Off disables the system proxy. Exclude routes everything except " +
                     "corporate/Russian/local traffic through singctl. Include routes only the " +
@@ -241,7 +250,7 @@ struct SysProxyScreen: View {
         do {
             let fetched = try await backend.sysProxyStatus()
             status = fetched
-            selectedMode = fetched.mode.isEmpty ? "off" : fetched.mode
+            selectedMode = fetched.desiredMode.isEmpty ? "off" : fetched.desiredMode
             statusError = nil
         } catch {
             statusError = error.localizedDescription
@@ -273,6 +282,7 @@ struct SysProxyScreen: View {
                 try await backend.sysProxySet(mode: selectedMode)
                 applyMessage = "Applied."
                 await loadStatus()
+                await loadConfig()
             } catch {
                 applyError = error.localizedDescription
             }

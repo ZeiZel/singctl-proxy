@@ -442,7 +442,7 @@ func TestStatusJSONFieldNames(t *testing.T) {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"mode", "service", "pac_url", "pac_server_up", "domain_count"} {
+	for _, key := range []string{"mode", "saved_mode", "service", "pac_url", "pac_server_up", "domain_count"} {
 		if _, ok := decoded[key]; !ok {
 			t.Errorf("SYSPROXY-STATUS lost the %q key; the macOS client decodes by exact name", key)
 		}
@@ -456,6 +456,44 @@ func TestStatusJSONFieldNames(t *testing.T) {
 	_ = json.Unmarshal(off, &offDecoded)
 	if _, present := offDecoded["pac_url"]; present {
 		t.Error("pac_url is expected to be omitted when off; the client relies on it being optional")
+	}
+}
+
+func TestManager_StatusSavedModeWhilePaused(t *testing.T) {
+	ns := newFakeNetworkSetup()
+	m := NewManager(ns)
+	defer m.Close()
+	if got := m.Status(); got.Mode != ModeOff || got.SavedMode != ModeOff || got.PACURL != "" {
+		t.Fatalf("initial status = %+v, want off with saved off and no PAC", got)
+	}
+	cfg := testExcludeConfig()
+	if err := m.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Status(); got.Mode != ModeExclude || got.SavedMode != ModeExclude || got.PACURL == "" {
+		t.Fatalf("active status = %+v, want exclude with PAC", got)
+	}
+	if err := m.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	paused := m.Status()
+	if paused.Mode != ModeOff || paused.SavedMode != ModeExclude || paused.PACURL != "" ||
+		paused.PACServerUp || paused.DomainCount != 0 {
+		t.Fatalf("paused status = %+v, want active off, saved exclude, no PAC", paused)
+	}
+	data, err := json.Marshal(paused)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["mode"] != "off" || decoded["saved_mode"] != "exclude" {
+		t.Fatalf("paused status JSON = %s", data)
+	}
+	if _, present := decoded["pac_url"]; present {
+		t.Fatalf("paused status exposed a PAC URL: %s", data)
 	}
 }
 
@@ -1208,6 +1246,187 @@ func TestManager_StartupWithPinnedPAC(t *testing.T) {
 			}
 			if got, _ := ns.Status(cfg.Service); got.AutoProxyEnabled {
 				t.Fatalf("reactivated the stale PAC on Off: %+v", got)
+			}
+		})
+	}
+}
+
+func closedLegacyEphemeralAddr(t *testing.T) (string, int) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if port < legacyEphemeralPACPortMin {
+		t.Skipf("OS assigned non-high ephemeral port %d", port)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), port
+}
+
+func TestManager_LegacyEphemeralPACMigration(t *testing.T) {
+	ns := newFakeNetworkSetup()
+	m1 := NewManager(ns)
+	cfg := testExcludeConfig()
+	cfg.Direct = []string{"vk.com"}
+	if err := m1.Apply(cfg); err != nil {
+		t.Fatalf("Apply on pre-upgrade manager: %v", err)
+	}
+	staleURL := m1.Status().PACURL
+	initial, _ := ns.Status("Wi-Fi")
+	savedBypass := append([]string(nil), initial.BypassDomains...)
+	if staleURL == "" || len(savedBypass) == 0 {
+		t.Fatalf("setup did not install a PAC: url=%q bypass=%v", staleURL, savedBypass)
+	}
+	if err := m1.Close(); err != nil {
+		t.Fatalf("close pre-upgrade listener: %v", err)
+	}
+	persisted, err := ParseINI(m1.Config().INI())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	m2 := NewManager(ns)
+	defer m2.Close()
+	if err := m2.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Restore(persisted); err != nil {
+		t.Fatalf("Restore on post-upgrade manager: %v", err)
+	}
+	got, _ := ns.Status("Wi-Fi")
+	if got.AutoProxyEnabled {
+		t.Fatalf("stale legacy PAC remained enabled: %+v", got)
+	}
+	if got.AutoProxyURL != staleURL || !reflect.DeepEqual(got.BypassDomains, savedBypass) {
+		t.Fatalf("legacy PAC disabled state lost URL/bypass: url=%q bypass=%v, want url=%q bypass=%v",
+			got.AutoProxyURL, got.BypassDomains, staleURL, savedBypass)
+	}
+	status := m2.Status()
+	if status.Mode != ModeOff || status.SavedMode != ModeExclude || status.PACURL != "" || status.PACServerUp {
+		t.Fatalf("paused status after migration = %+v", status)
+	}
+	if m2.Config().Mode != ModeExclude {
+		t.Fatalf("migration discarded saved mode: %+v", m2.Config())
+	}
+
+	if err := m2.Resume(); err != nil {
+		t.Fatalf("Resume after migration: %v", err)
+	}
+	got, _ = ns.Status("Wi-Fi")
+	if !got.AutoProxyEnabled || got.AutoProxyURL == staleURL || got.AutoProxyURL != m2.Status().PACURL ||
+		!m2.Status().PACServerUp || !reflect.DeepEqual(got.BypassDomains, savedBypass) {
+		t.Fatalf("Resume did not install a fresh PAC: state=%+v status=%+v", got, m2.Status())
+	}
+
+	if err := m2.Suspend(); err != nil {
+		t.Fatalf("Suspend after migration: %v", err)
+	}
+	got, _ = ns.Status("Wi-Fi")
+	if got.AutoProxyEnabled || got.AutoProxyURL != staleURL || !reflect.DeepEqual(got.BypassDomains, savedBypass) {
+		t.Fatalf("Off did not preserve disabled legacy PAC: %+v, want url=%q bypass=%v", got, staleURL, savedBypass)
+	}
+	if status := m2.Status(); status.Mode != ModeOff || status.SavedMode != ModeExclude || status.PACURL != "" {
+		t.Fatalf("status after Suspend = %+v", status)
+	}
+}
+
+func TestManager_LegacyEphemeralPACMigrationCases(t *testing.T) {
+	closedAddr, closedPort := closedLegacyEphemeralAddr(t)
+	liveLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = liveLn.Close() })
+	livePort := liveLn.Addr().(*net.TCPAddr).Port
+	if livePort < legacyEphemeralPACPortMin {
+		t.Skipf("OS assigned non-high live port %d", livePort)
+	}
+	canonical := "http://" + closedAddr + "/proxy.pac"
+	saved := []string{"vk.com"}
+	defaultConfig := func() Config {
+		return Config{Mode: ModeExclude, Host: "127.0.0.1", Port: 2080, Service: "Wi-Fi",
+			PACPort: 0, Direct: append([]string(nil), saved...)}
+	}
+	emptySavedConfig := func() Config {
+		cfg := defaultConfig()
+		cfg.Direct = nil
+		return cfg
+	}
+	tests := []struct {
+		name      string
+		cfg       Config
+		url       string
+		bypass    []string
+		web       bool
+		secure    bool
+		dialErr   error
+		wantClean bool
+	}{
+		{name: "stale", cfg: defaultConfig(), url: canonical, bypass: saved, wantClean: true},
+		{name: "live", cfg: defaultConfig(), url: fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", livePort), bypass: saved},
+		{name: "mismatched bypass", cfg: defaultConfig(), url: canonical, bypass: []string{"other.test"}},
+		{name: "empty saved bypass", cfg: emptySavedConfig(), url: canonical, bypass: nil},
+		{name: "empty current bypass", cfg: defaultConfig(), url: canonical, bypass: nil},
+		{name: "manual web proxy", cfg: defaultConfig(), url: canonical, bypass: saved, web: true},
+		{name: "manual secure proxy", cfg: defaultConfig(), url: canonical, bypass: saved, secure: true},
+		{name: "foreign https", cfg: defaultConfig(), url: "https://example.test/proxy.pac", bypass: saved},
+		{name: "foreign localhost", cfg: defaultConfig(), url: fmt.Sprintf("http://localhost:%d/proxy.pac", closedPort), bypass: saved},
+		{name: "foreign loopback alias", cfg: defaultConfig(), url: fmt.Sprintf("http://127.0.0.2:%d/proxy.pac", closedPort), bypass: saved},
+		{name: "foreign query", cfg: defaultConfig(), url: canonical + "?x=1", bypass: saved},
+		{name: "foreign wrong path", cfg: defaultConfig(), url: fmt.Sprintf("http://127.0.0.1:%d/other.pac", closedPort), bypass: saved},
+		{name: "malformed low port", cfg: defaultConfig(), url: "http://127.0.0.1:80/proxy.pac", bypass: saved},
+		{name: "malformed legacy fixed port", cfg: defaultConfig(), url: fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", LegacyPACPort), bypass: saved},
+		{name: "malformed leading zero", cfg: defaultConfig(), url: fmt.Sprintf("http://127.0.0.1:0%d/proxy.pac", closedPort), bypass: saved},
+		{name: "malformed out of range", cfg: defaultConfig(), url: "http://127.0.0.1:65536/proxy.pac", bypass: saved},
+		{name: "malformed userinfo", cfg: defaultConfig(), url: fmt.Sprintf("http://user@127.0.0.1:%d/proxy.pac", closedPort), bypass: saved},
+		{name: "malformed empty port", cfg: defaultConfig(), url: "http://127.0.0.1:/proxy.pac", bypass: saved},
+		{name: "ambiguous dial error", cfg: defaultConfig(), url: canonical, bypass: saved,
+			dialErr: fmt.Errorf("probe: %w", syscall.ETIMEDOUT)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.dialErr != nil {
+				oldDial := dialPACProbe
+				dialPACProbe = func(string) (net.Conn, error) { return nil, tc.dialErr }
+				defer func() { dialPACProbe = oldDial }()
+			}
+			ns := newFakeNetworkSetup()
+			ns.autoEnabled["Wi-Fi"] = true
+			ns.autoURL["Wi-Fi"] = tc.url
+			ns.bypassDomains["Wi-Fi"] = append([]string(nil), tc.bypass...)
+			ns.webEnabled["Wi-Fi"] = tc.web
+			ns.secureEnabled["Wi-Fi"] = tc.secure
+			m := NewManager(ns)
+			defer m.Close()
+			if err := m.Suspend(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Restore(tc.cfg); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := ns.Status("Wi-Fi")
+			calls := ns.callLog()
+			if tc.wantClean {
+				if got.AutoProxyEnabled || got.AutoProxyURL != tc.url ||
+					!reflect.DeepEqual(got.BypassDomains, tc.bypass) {
+					t.Fatalf("stale legacy PAC not disabled reversibly: %+v", got)
+				}
+				if len(calls) != 1 || calls[0] != "DisableAutoProxy Wi-Fi" {
+					t.Fatalf("unexpected writes cleaning stale PAC: %v", calls)
+				}
+				return
+			}
+			if !got.AutoProxyEnabled || got.AutoProxyURL != tc.url ||
+				!reflect.DeepEqual(got.BypassDomains, tc.bypass) ||
+				got.WebProxyEnabled != tc.web || got.SecureWebProxyEnabled != tc.secure {
+				t.Fatalf("unowned settings changed: %+v", got)
+			}
+			if len(calls) != 0 {
+				t.Fatalf("unowned settings touched NetworkSetup: %v", calls)
 			}
 		})
 	}

@@ -216,8 +216,11 @@ struct ConsoleLine: Codable, Equatable, Identifiable {
 /// `proxy-pac`/`proxy-off` targets used to drive by hand — see
 /// SysProxyScreen.swift.
 struct SysProxyStatus: Codable, Equatable {
-    /// "off" | "exclude" | "include".
+    /// "off" | "exclude" | "include" — the active applied mode.
     var mode: String
+    /// Configured/desired mode, retained while the proxy is stopped. Older
+    /// daemons omit `saved_mode`; decoding falls back to `mode` for them.
+    var savedMode: String
     var pacServerUp: Bool
     var service: String
     var pacURL: String
@@ -231,14 +234,16 @@ struct SysProxyStatus: Codable, Equatable {
     /// screen shows a decoding error instead of "Off".
     enum CodingKeys: String, CodingKey {
         case mode
+        case savedMode = "saved_mode"
         case service
         case pacServerUp = "pac_server_up"
         case pacURL = "pac_url"
         case domains = "domain_count"
     }
 
-    init(mode: String, pacServerUp: Bool, service: String, pacURL: String, domains: Int) {
+    init(mode: String, pacServerUp: Bool, service: String, pacURL: String, domains: Int, savedMode: String? = nil) {
         self.mode = mode
+        self.savedMode = (savedMode?.isEmpty == false) ? savedMode! : mode
         self.pacServerUp = pacServerUp
         self.service = service
         self.pacURL = pacURL
@@ -248,11 +253,20 @@ struct SysProxyStatus: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         mode = try container.decodeIfPresent(String.self, forKey: .mode) ?? "off"
+        let decodedSaved = try container.decodeIfPresent(String.self, forKey: .savedMode)
+        savedMode = (decodedSaved?.isEmpty == false) ? decodedSaved! : mode
         service = try container.decodeIfPresent(String.self, forKey: .service) ?? ""
         pacServerUp = try container.decodeIfPresent(Bool.self, forKey: .pacServerUp) ?? false
         pacURL = try container.decodeIfPresent(String.self, forKey: .pacURL) ?? ""
         domains = try container.decodeIfPresent(Int.self, forKey: .domains) ?? 0
     }
+
+    /// Saved mode with a fallback for any status constructed before
+    /// `savedMode` existed.
+    var desiredMode: String { savedMode.isEmpty ? mode : savedMode }
+
+    /// The saved mode is intentionally not active until the proxy starts.
+    var isDeferredActivation: Bool { mode == "off" && desiredMode != "off" }
 
     static let empty = SysProxyStatus(mode: "off", pacServerUp: false, service: "", pacURL: "", domains: 0)
 }

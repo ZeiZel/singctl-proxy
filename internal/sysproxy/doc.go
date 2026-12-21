@@ -37,7 +37,10 @@
 //     replacing the Makefile's separate LaunchAgent.
 //
 // A fresh Manager is inert. Restore stages saved rules while stopped and
-// may release a verified stale fixed-port PAC. Resume installs the PAC only
-// after the local proxy starts. Suspend restores the pre-activation settings
-// without forgetting the rules. No background process watches preferences.
+// may release a verified stale fixed-port PAC or conservatively disable an
+// unmarked legacy ephemeral PAC while preserving its URL and bypass list.
+// Ownership of an unmarked URL is inferred, so ambiguous settings are left
+// untouched. Resume installs the PAC only after the local proxy starts.
+// Suspend restores the pre-activation settings without forgetting the rules.
+// No background process watches preferences.
 package sysproxy
