@@ -1,0 +1,15 @@
+# singctl user unit (managed); do not edit
+[Unit]
+Description=Singctl proxy and VPN service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=__BIN__ --daemon
+Environment=SINGCTL_CONFIG_DIR=__CONFIG_DIR__
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,38 @@
+[package]
+name = "singctl-ui"
+version = "1.18.0-dev.0"
+edition = "2024"
+license = "MIT"
+description = "Singctl GPUI desktop client library"
+publish = false
+
+[lib]
+name = "singctl_ui"
+path = "src/lib.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "wayland", "x11"] }
+base64 = "0.22"
+tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-segmentation = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = 0
+
+# gpui-macros 0.3.0 calls `str::trim_prefix`, stabilized in Rust 1.100.
+# Keep the build usable on the repository's Rust 1.99 toolchain with the
+# equivalent stable `strip_prefix` expression; no API or behaviour changes.
+[patch.crates-io]
+gpui-macros = { path = "vendor/gpui-macros" }
+# gpui 0.3.0 uses `std::mem::DropGuard` (stable in Rust 1.100). The vendored
+# copy replaces that one guard with an equivalent local Drop implementation.
+gpui = { path = "vendor/gpui" }

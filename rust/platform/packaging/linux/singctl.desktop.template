@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Singctl
+Comment=Singctl proxy and VPN
+Exec=__BIN__ gui
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true
+X-Singctl-Managed=true

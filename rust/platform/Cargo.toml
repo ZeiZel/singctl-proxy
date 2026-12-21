@@ -1,0 +1,25 @@
+[package]
+name = "singctl-platform"
+version = "1.18.0-dev.0"
+edition = "2024"
+license = "MIT"
+description = "Native macOS/Linux OS integration for singctl (system proxy, VPN cleanup, DNS, networking, per-app routing, startup and staged installer)"
+publish = false
+
+[lib]
+name = "singctl_platform"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+plist = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+
+[profile.release]
+opt-level = 2
+lto = false
+strip = false
