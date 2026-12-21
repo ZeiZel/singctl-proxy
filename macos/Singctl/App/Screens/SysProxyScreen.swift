@@ -1,25 +1,9 @@
 // SysProxyScreen.swift
 //
-// The macOS system proxy (a generated PAC + `networksetup`) — previously only
-// reachable via `make proxy-on`/`proxy-pac`/`proxy-off` in a terminal, now
-// applied by the daemon (root) through the SYSPROXY-* control verbs (see
-// Backend.swift's doc comment on that MARK section). Three explicit modes —
-// Off / Exclude / Include, mirroring proxy-off / proxy-on / proxy-pac — plus
-// a domain-list editor with Import (paste or file).
-//
-// SAFETY: opening this screen only READS state (`sysProxyStatus`/
-// `sysProxyConfig`, in the initial `.task` below). Nothing is ever applied to
-// the machine's network configuration without an explicit "Apply mode" or
-// "Import" click — this toggle affects the user's whole machine, so the app
-// silently changing it on tab-open would be a serious misbehaviour. This is
-// why the mode picker below is bound to a LOCAL `selectedMode`, unlike
-// DashboardScreen's mode switch (which applies immediately on selection) —
-// see `modeCard`.
-//
-// App Store build: `TunnelBackend` throws "unsupported" for all four SYSPROXY-*
-// verbs (no root daemon, no `networksetup` access in the sandbox) rather than
-// faking success — this screen still renders (same pattern as ProxiesScreen
-// for PROXY-GROUP/-SELECT) and simply surfaces that error inline.
+// The macOS system proxy (generated PAC + `networksetup`). Opening this
+// screen only READS state; nothing is applied without an explicit
+// "Apply mode" or "Import" click. Clearly separates the active applied mode
+// from the saved/configured mode that applies when the proxy next starts.
 
 import SwiftUI
 import AppKit
@@ -47,10 +31,8 @@ struct SysProxyScreen: View {
         SegmentedOption("exclude", "Exclude"),
         SegmentedOption("include", "Include"),
     ]
-    /// Deliberately NOT bound straight to `status.mode` — see the file-level
-    /// safety note. Seeded from `status.desiredMode` (the saved mode even while
-    /// the proxy is stopped) once `loadStatus()` returns, and re-seeded after a
-    /// successful apply.
+    /// Deliberately NOT bound straight to `status.mode`: seeded from
+    /// `status.desiredMode` once status loads and re-seeded after apply.
     @State private var selectedMode = "off"
     @State private var isApplyingMode = false
     @State private var applyError: String?
@@ -60,29 +42,25 @@ struct SysProxyScreen: View {
 
     @State private var importText = ""
     @State private var isImporting = false
-    /// Separate from `isImporting`: this covers only the "Import file…"
-    /// picker's read (loads text into the editor), not the "Import" button's
-    /// SYSPROXY-IMPORT send — the two can't overlap in practice but keeping
-    /// distinct flags avoids one action's spinner/disabled state leaking
-    /// into the other's button.
     @State private var isImportingFile = false
     @State private var importError: String?
     @State private var importMessage: String?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.md) {
-                SectionHeader(title: "System proxy")
+            VStack(alignment: .leading, spacing: Spacing.cardGap) {
+                SectionHeader(title: "System proxy", subtitle: "Route apps through a local PAC file")
                 statusCard
                 modeCard
                 importCard
                 configCard
             }
-            .padding(Spacing.lg)
+            .padding(.horizontal, Spacing.screen)
+            .padding(.vertical, Spacing.screen)
         }
+        .background(Color.sCanvas)
         .task {
             // Read-only on open: SYSPROXY-STATUS + SYSPROXY-CONFIG only.
-            // SYSPROXY-SET/-IMPORT are never called from here.
             await loadStatus()
             await loadConfig()
         }
@@ -97,29 +75,56 @@ struct SysProxyScreen: View {
             }
             .keyboardShortcut("r", modifiers: .command)
         } content: {
-            VStack(alignment: .leading, spacing: Spacing.sm) {
+            VStack(alignment: .leading, spacing: Spacing.md) {
                 if let statusError {
-                    Text(statusError).font(.appSecondary).foregroundStyle(Color.sDanger)
+                    Text(statusError)
+                        .font(.appSecondary)
+                        .foregroundStyle(Color.sDanger)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+
+                HStack(spacing: Spacing.sm) {
+                    Text("Active mode")
+                        .font(.appSecondary)
+                        .foregroundStyle(Color.sTextDim)
+                    Spacer()
+                    Badge(
+                        text: modeLabel(status.mode),
+                        tone: status.mode == "off" || status.mode.isEmpty ? .dim : .ok,
+                        dot: true
+                    )
+                }
+
                 Grid(alignment: .topLeading, horizontalSpacing: Spacing.xl, verticalSpacing: Spacing.md) {
                     GridRow {
-                        StatTile(label: "Mode", value: Self.modeLabel(status.mode))
                         StatTile(label: "Network service", value: status.service.isEmpty ? "—" : status.service)
-                    }
-                    GridRow {
                         StatTile(
                             label: "PAC server",
                             value: status.pacServerUp ? "Up" : "Down",
-                            tone: status.pacServerUp ? .ok : .danger
+                            tone: status.pacServerUp ? .ok : .dim
                         )
-                        StatTile(label: "Domains", value: "\(status.domains)")
+                        StatTile(label: "Active domains", value: "\(status.domains)")
+                    }
+                    GridRow {
+                        StatTile(
+                            label: "Saved mode",
+                            value: modeLabel(status.desiredMode),
+                            tone: status.isDeferredActivation ? .warn : .default
+                        )
+                        StatTile(
+                            label: "Saved mode state",
+                            value: status.isDeferredActivation ? "Applies on next start" : "Matches active mode"
+                        )
                     }
                 }
+
                 if !status.pacURL.isEmpty {
                     Text(status.pacURL)
-                        .font(.system(size: 16, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(Color.sTextDim)
                         .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -129,16 +134,23 @@ struct SysProxyScreen: View {
     // MARK: - Mode
 
     private var modeCard: some View {
-        Card(title: "Mode") {
+        Card(title: "Saved mode") {
+            Badge(
+                text: "Active now: \(modeLabel(status.mode))",
+                tone: status.mode == "off" || status.mode.isEmpty ? .dim : .ok
+            )
+        } content: {
             VStack(alignment: .leading, spacing: Spacing.md) {
                 SegmentedControl(options: modeOptions, selection: $selectedMode, disabled: isApplyingMode)
+                    .frame(maxWidth: 330)
                 if status.isDeferredActivation {
                     Text(
-                        "The proxy is stopped. The saved mode (\(Self.modeLabel(status.desiredMode))) " +
+                        "The proxy is stopped. Saved mode \(modeLabel(status.desiredMode)) " +
                         "will be applied automatically when the proxy starts."
                     )
                     .font(.appSecondary)
-                    .foregroundStyle(Color.sTextDim)
+                    .foregroundStyle(Color.sWarn)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
                 Text(
                     "Off disables the system proxy. Exclude routes everything except " +
@@ -146,8 +158,9 @@ struct SysProxyScreen: View {
                     "domain list below. Selecting a mode does not apply it — click Apply mode."
                 )
                 .font(.appSecondary)
-                .foregroundStyle(Color.sTextFaint)
-                HStack(spacing: Spacing.sm) {
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: Spacing.md) {
                     AppButton("Apply mode", icon: "checkmark.circle", isLoading: isApplyingMode) {
                         applyMode()
                     }
@@ -165,20 +178,30 @@ struct SysProxyScreen: View {
     // MARK: - Import
 
     private var importCard: some View {
-        Card(title: "Import domain list / config") {
+        Card(title: "Import rules") {
             VStack(alignment: .leading, spacing: Spacing.sm) {
                 TextEditor(text: $importText)
-                    .font(.system(size: 16, design: .monospaced))
+                    .font(.system(size: 14, design: .monospaced))
+                    .foregroundStyle(Color.sText)
                     .scrollContentBackground(.hidden)
-                    .frame(minHeight: 120, maxHeight: 220)
+                    .frame(minHeight: 110, maxHeight: 200)
                     .disabled(isImporting)
-                    .padding(Spacing.xs)
-                    .background(Color.sBgSoft)
-                    .clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
+                    .padding(Spacing.sm)
+                    .background(Color.sSoft, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
                     .overlay(
-                        RoundedRectangle(cornerRadius: Radius.sm, style: .continuous)
+                        RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
                             .strokeBorder(Color.sBorder, lineWidth: 1)
                     )
+                    .overlay(alignment: .topLeading) {
+                        if importText.isEmpty {
+                            Text("Paste INI, YAML or one domain per line…")
+                                .font(.appSecondary)
+                                .foregroundStyle(Color.sTextDim)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 10)
+                                .allowsHitTesting(false)
+                        }
+                    }
                 HStack(spacing: Spacing.sm) {
                     AppButton(
                         "Import file…", kind: .ghost, icon: "doc.badge.plus",
@@ -206,7 +229,8 @@ struct SysProxyScreen: View {
                     "daemon until you click Import."
                 )
                 .font(.appSecondary)
-                .foregroundStyle(Color.sTextFaint)
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -215,7 +239,7 @@ struct SysProxyScreen: View {
 
     private var configCard: some View {
         Card(title: "Applied config") {
-            HStack(spacing: Spacing.xs) {
+            HStack(spacing: Spacing.sm) {
                 AppButton("Copy", kind: .ghost, icon: "doc.on.doc", disabled: currentConfigText.isEmpty) {
                     copyConfig()
                 }
@@ -227,17 +251,26 @@ struct SysProxyScreen: View {
             if let configError {
                 Text(configError).font(.appSecondary).foregroundStyle(Color.sDanger)
             } else if currentConfigText.isEmpty {
-                EmptyState(text: isLoadingConfig ? "Loading config…" : "No config applied.", symbol: "doc.text")
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                EmptyState(
+                    text: isLoadingConfig ? "Loading config…" : "No config applied.",
+                    symbol: "doc.text"
+                )
+                .frame(maxWidth: .infinity, alignment: .leading)
             } else {
                 ScrollView {
                     Text(currentConfigText)
-                        .font(.system(size: 16, design: .monospaced))
+                        .font(.system(size: 13, design: .monospaced))
                         .foregroundStyle(Color.sTextDim)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: 220)
+                .padding(Spacing.md)
+                .frame(maxHeight: 200)
+                .background(Color.sSoft, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                        .strokeBorder(Color.sBorder, lineWidth: 1)
+                )
             }
         }
     }
@@ -270,8 +303,6 @@ struct SysProxyScreen: View {
 
     // MARK: - Mode action (mutating)
 
-    /// The one place SYSPROXY-SET is ever sent — only from an explicit
-    /// "Apply mode" click (see the file-level safety note).
     private func applyMode() {
         isApplyingMode = true
         applyError = nil
@@ -291,8 +322,6 @@ struct SysProxyScreen: View {
 
     // MARK: - Import actions (mutating)
 
-    /// Sends the pasted/loaded editor text via SYSPROXY-IMPORT — only from an
-    /// explicit "Import" click.
     private func importPasted() {
         let text = importText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -313,21 +342,12 @@ struct SysProxyScreen: View {
         }
     }
 
-    /// Opens an `NSOpenPanel` for INI/YAML/text rules files and loads the picked
-    /// file's contents into the import editor — mirrors KeysScreen's
-    /// `importConfigFile()` (WireGuard Config mode) exactly, including that
-    /// this only loads text for review; the explicit "Import" button above
-    /// is what actually sends SYSPROXY-IMPORT.
     private func importFile() {
         let panel = NSOpenPanel()
         panel.title = "Import system proxy config"
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        // INI is the documented rules format singctl ships
-        // (packaging/macos/singctl-proxy-rules.ini), so it must be selectable —
-        // .plainText alone does NOT cover a .ini file, and the panel would grey
-        // the shipped rules file out.
         var allowedTypes: [UTType] = [.plainText, .text, .data]
         if let iniType = UTType(filenameExtension: "ini") { allowedTypes.append(iniType) }
         if let confType = UTType(filenameExtension: "conf") { allowedTypes.append(confType) }
@@ -361,7 +381,7 @@ struct SysProxyScreen: View {
 
     // MARK: - Formatting
 
-    private static func modeLabel(_ mode: String) -> String {
+    private func modeLabel(_ mode: String) -> String {
         switch mode {
         case "off": return "Off"
         case "exclude": return "Exclude"

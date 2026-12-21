@@ -61,6 +61,21 @@ extension EnvironmentValues {
 }
 #endif
 
+/// Optional navigation access for screens that need to jump to another
+/// section. `RootView` injects its real `NavigationModel`; isolated fixtures
+/// or previews that omit it get `nil` instead of trapping, and navigation
+/// buttons disable themselves rather than acting dead.
+private struct NavigationModelKey: EnvironmentKey {
+    static let defaultValue: NavigationModel? = nil
+}
+
+extension EnvironmentValues {
+    var navigationModel: NavigationModel? {
+        get { self[NavigationModelKey.self] }
+        set { self[NavigationModelKey.self] = newValue }
+    }
+}
+
 private struct BackendKey: EnvironmentKey {
     static let defaultValue: Backend = {
         #if APPSTORE

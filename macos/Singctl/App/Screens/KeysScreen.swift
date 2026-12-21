@@ -80,21 +80,20 @@ struct KeysScreen: View {
     @State private var removeSubTarget: Subscription?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            SectionHeader(title: "Keys")
+        VStack(alignment: .leading, spacing: Spacing.cardGap) {
+            SectionHeader(title: "Keys", subtitle: "Manage profiles and subscriptions")
 
             if let errorMessage {
-                Text(errorMessage)
-                    .font(.appSecondary)
-                    .foregroundStyle(Color.sDanger)
+                statusError(errorMessage)
             }
 
             addCard
             subscriptionsCard
             loadedCard
         }
-        .padding(Spacing.lg)
-        .searchable(text: $keySearch, prompt: "Search keys")
+        .padding(.horizontal, Spacing.screen)
+        .padding(.vertical, Spacing.screen)
+        .background(Color.sCanvas)
         .task { await load() }
         .alert("Rename key", isPresented: renameBinding) {
             TextField("Name", text: $renameText)
@@ -123,36 +122,56 @@ struct KeysScreen: View {
         }
     }
 
+    private func statusError(_ message: String) -> some View {
+        HStack(spacing: Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.sDanger)
+            Text(message).font(.appSecondary).foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.sDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(Color.sDanger.opacity(0.22), lineWidth: 1)
+        )
+    }
+
     // MARK: - Add key
 
     private var addCard: some View {
-        Card(title: "Add key") {
-            VStack(alignment: .leading, spacing: Spacing.md) {
-                SegmentedControl(
-                    options: [
-                        .init(KeyInputMode.link, "Link"),
-                        .init(KeyInputMode.config, "Config"),
-                    ],
-                    selection: $inputMode,
-                    disabled: isMutating
-                )
-                switch inputMode {
-                case .link:
-                    linkInput
-                case .config:
-                    configInput
-                }
+        Card(title: "Add a key") {
+            SegmentedControl(
+                options: [
+                    .init(KeyInputMode.link, "Link"),
+                    .init(KeyInputMode.config, "Config"),
+                ],
+                selection: $inputMode,
+                disabled: isMutating
+            )
+            .frame(width: 220)
+        } content: {
+            switch inputMode {
+            case .link:
+                linkInput
+            case .config:
+                configInput
             }
         }
     }
 
-    /// The default mode: a single-line share link, unchanged from before the
-    /// Config mode existed.
+    /// The default mode: a single-line share link.
     private var linkInput: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
             HStack(spacing: Spacing.sm) {
                 TextField("Paste a key link…", text: $newLink)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
+                    .font(.appSecondary)
+                    .foregroundStyle(Color.sText)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .softFieldSurface()
                     .disabled(isMutating)
                     .onSubmit { addKey() }
                 AppButton(
@@ -164,30 +183,40 @@ struct KeysScreen: View {
             }
             Text("Supported: vless://, vmess://, trojan://, ss://, hysteria2:// (hy2://), hysteria:// (hy://), tuic://, anytls://")
                 .font(.appSecondary)
-                .foregroundStyle(Color.sTextFaint)
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
             Text("Multiple keys form an automatic latency-tested failover group (priority follows order).")
                 .font(.appSecondary)
-                .foregroundStyle(Color.sTextFaint)
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     /// The WireGuard mode: a multi-line INI editor plus a file importer.
-    /// There is deliberately no protocol dropdown here — WireGuard is the
-    /// only protocol this mode adds.
     private var configInput: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
             TextEditor(text: $newConfig)
-                .font(.system(size: 16, design: .monospaced))
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(Color.sText)
                 .scrollContentBackground(.hidden)
-                .frame(minHeight: 120, maxHeight: 220)
+                .frame(minHeight: 110, maxHeight: 200)
                 .disabled(isMutating)
-                .padding(Spacing.xs)
-                .background(Color.sBgSoft)
-                .clipShape(RoundedRectangle(cornerRadius: Radius.sm, style: .continuous))
+                .padding(Spacing.sm)
+                .background(Color.sSoft, in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: Radius.sm, style: .continuous)
+                    RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
                         .strokeBorder(Color.sBorder, lineWidth: 1)
                 )
+                .overlay(alignment: .topLeading) {
+                    if newConfig.isEmpty {
+                        Text("Paste a WireGuard config ([Interface] / [Peer])…")
+                            .font(.appSecondary)
+                            .foregroundStyle(Color.sTextDim)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 10)
+                            .allowsHitTesting(false)
+                    }
+                }
             HStack(spacing: Spacing.sm) {
                 AppButton(
                     "Import file…", kind: .ghost, icon: "doc.badge.plus",
@@ -205,7 +234,8 @@ struct KeysScreen: View {
             }
             Text("For WireGuard configs ([Interface] / [Peer]) — paste one or import a .conf file. Link protocols (vless://, vmess://, …) are auto-detected in Link mode above; there's no protocol picker here on purpose.")
                 .font(.appSecondary)
-                .foregroundStyle(Color.sTextFaint)
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -226,7 +256,12 @@ struct KeysScreen: View {
             VStack(alignment: .leading, spacing: Spacing.sm) {
                 HStack(spacing: Spacing.sm) {
                     TextField("Paste a subscription URL…", text: $newSubURL)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.appSecondary)
+                        .foregroundStyle(Color.sText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .softFieldSurface()
                         .disabled(isSubMutating)
                         .onSubmit { addSubscription() }
                     AppButton(
@@ -244,11 +279,12 @@ struct KeysScreen: View {
                 if let subStatusMessage {
                     Text(subStatusMessage)
                         .font(.appSecondary)
-                        .foregroundStyle(Color.sTextFaint)
+                        .foregroundStyle(Color.sOk)
                 }
                 Text("A subscription's servers refresh automatically and can't be renamed or deleted individually — remove the whole subscription instead.")
                     .font(.appSecondary)
-                    .foregroundStyle(Color.sTextFaint)
+                    .foregroundStyle(Color.sTextDim)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if subscriptions.isEmpty {
                     EmptyState(text: "No subscriptions added.", symbol: "link")
@@ -270,7 +306,7 @@ struct KeysScreen: View {
                 Text(subscription.label)
                     .font(.appBody)
                     .foregroundStyle(Color.sText)
-                Badge(text: "\(subscription.links.count) servers", tone: .dim)
+                Badge(text: "\(subscription.links.count) \(subscription.links.count == 1 ? "server" : "servers")", tone: .dim)
                 Spacer()
                 Text(Self.relativeUpdateLabel(subscription.lastUpdateDate))
                     .font(.appSecondary)
@@ -305,70 +341,69 @@ struct KeysScreen: View {
                 .keyboardShortcut("r", modifiers: .command)
             }
         } content: {
-            if filteredKeys.isEmpty {
-                EmptyState(
-                    text: isLoading ? "Loading keys…" : (keySearch.isEmpty ? "No keys loaded." : "No keys match your search."),
-                    symbol: keySearch.isEmpty ? "key" : "magnifyingglass"
-                )
+            VStack(alignment: .leading, spacing: Spacing.md) {
+                SearchField("Search keys by name or protocol", text: $keySearch)
+                    .frame(maxWidth: 492)
+
+                if filteredKeys.isEmpty {
+                    EmptyState(
+                        text: isLoading ? "Loading keys…" : (keySearch.isEmpty ? "No keys loaded." : "No keys match your search."),
+                        symbol: keySearch.isEmpty ? "key" : "magnifyingglass"
+                    )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List {
-                    ForEach(filteredKeys) { row in
-                        HStack(spacing: Spacing.md) {
-                            Text("\(row.index + 1)")
-                                .font(.appSecondary)
-                                .foregroundStyle(Color.sTextDim)
-                                .frame(width: 24, alignment: .leading)
-                            HStack(spacing: Spacing.sm) {
-                                // The name is arbitrary-length and freely
-                                // truncates; the badges are short, fixed
-                                // vocabulary ("VLESS", "Hysteria2", …) and
-                                // must never be compressed to fit — fixedSize
-                                // pins each badge to its own intrinsic width
-                                // so the HStack takes the shortfall out of
-                                // the name instead (see the file-level bug
-                                // this fixes: badges rendering as "VL..").
-                                Text(row.name)
-                                    .font(.appBody)
-                                    .foregroundStyle(Color.sText)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .frame(minWidth: 60, alignment: .leading)
-                                Badge(text: row.protocolLabel, tone: .dim)
-                                    .fixedSize()
-                                if row.isSubscriptionOwned {
-                                    Badge(text: "Subscription", tone: .accent)
+                } else {
+                    List {
+                        ForEach(filteredKeys) { row in
+                            HStack(spacing: Spacing.md) {
+                                Text("\(row.index + 1)")
+                                    .font(.appSecondary)
+                                    .foregroundStyle(Color.sTextDim)
+                                    .frame(width: 24, alignment: .leading)
+                                HStack(spacing: Spacing.sm) {
+                                    Text(row.name)
+                                        .font(.appBody.weight(.medium))
+                                        .foregroundStyle(Color.sText)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                        .frame(minWidth: 60, alignment: .leading)
+                                    Badge(text: row.protocolLabel, tone: .dim)
                                         .fixedSize()
+                                    if row.isSubscriptionOwned {
+                                        Badge(text: "Subscription", tone: .accent)
+                                            .fixedSize()
+                                    }
+                                }
+                                Text(row.masked)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundStyle(Color.sTextDim)
+                                    .lineLimit(1)
+                                Spacer()
+                                HStack(spacing: Spacing.xs) {
+                                    AppButton(
+                                        "Rename", kind: .ghost,
+                                        disabled: isMutating || row.isSubscriptionOwned || row.isWireGuard
+                                    ) {
+                                        renameTarget = row
+                                        renameText = row.name
+                                    }
+                                    .help(Self.renameHelp(for: row))
+                                    AppButton("Delete", kind: .danger, disabled: isMutating || row.isSubscriptionOwned) {
+                                        deleteTarget = row
+                                    }
+                                    .help(row.isSubscriptionOwned ? Self.subscriptionOwnedHelp : "")
                                 }
                             }
-                            Text(row.masked)
-                                .font(.system(size: 16, design: .monospaced))
-                                .foregroundStyle(Color.sTextDim)
-                                .lineLimit(1)
-                            Spacer()
-                            HStack(spacing: Spacing.xs) {
-                                AppButton(
-                                    "Rename", kind: .ghost,
-                                    disabled: isMutating || row.isSubscriptionOwned || row.isWireGuard
-                                ) {
-                                    renameTarget = row
-                                    renameText = row.name
-                                }
-                                .help(Self.renameHelp(for: row))
-                                AppButton("Delete", kind: .danger, disabled: isMutating || row.isSubscriptionOwned) {
-                                    deleteTarget = row
-                                }
-                                .help(row.isSubscriptionOwned ? Self.subscriptionOwnedHelp : "")
-                            }
+                            .padding(.vertical, Spacing.xs)
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
                         }
-                        .padding(.vertical, Spacing.xs)
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                     }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
             }
+            .frame(maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxHeight: .infinity)
     }

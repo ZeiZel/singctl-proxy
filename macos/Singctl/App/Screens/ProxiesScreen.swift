@@ -1,16 +1,8 @@
 // ProxiesScreen.swift
 //
-// The failover group's live member list, via `Backend.proxyGroup()`/
-// `proxySelect(_:)` (PROXY-GROUP/PROXY-SELECT — see Backend.swift). Unlike
-// the read-only version this replaces, every member row is clickable: it
-// pins the group to that server, and a dedicated "Auto" row restores
-// automatic urltest selection. `available == false` (single-server mode, no
-// group at all) hides the picker entirely.
-//
-// State is owned locally and refreshed on a short timer, the same shape as
-// AppsScreen's `refreshLoop()`/`mutatingBundleIDs` — not routed through
-// LiveStore, since `subList`/`subAdd`-style screen-owned calls are the
-// pattern this feature follows (see Backend.swift's doc comment).
+// The failover group's live member list via `Backend.proxyGroup()`/
+// `proxySelect(_:)`. Search filters by member name or raw tag; the Auto
+// control restores automatic urltest selection and clicking a node pins it.
 
 import SwiftUI
 
@@ -21,40 +13,124 @@ struct ProxiesScreen: View {
     @State private var group: ProxyGroup = .empty
     @State private var errorMessage: String?
     @State private var isRefreshing = false
-    /// The tag ("auto" or a member tag) currently being applied via
-    /// PROXY-SELECT, or nil when no selection is in flight. Only one
-    /// selection is allowed at a time — every row disables while this is set,
-    /// and the row matching it shows an inline spinner.
     @State private var pendingTag: String?
+    @State private var searchText = ""
 
-    private static let minScaleMs = 300
-    /// Mirrors AppsScreen's shared refresh cadence — a live list that changes
-    /// on its own (urltest re-probing), not just on user action.
     private static let refreshInterval: UInt64 = 4_000_000_000
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            SectionHeader(title: "Proxies") {
-                AppButton("Refresh", kind: .ghost, icon: "arrow.clockwise", isLoading: isRefreshing, disabled: pendingTag != nil) {
+        VStack(alignment: .leading, spacing: Spacing.cardGap) {
+            SectionHeader(title: "Proxies", subtitle: "Choose a node for your traffic") {
+                AppButton(
+                    "Refresh", kind: .ghost, icon: "arrow.clockwise",
+                    isLoading: isRefreshing, disabled: pendingTag != nil
+                ) {
                     refreshNow()
                 }
                 .keyboardShortcut("r", modifiers: .command)
             }
 
             if let errorMessage {
-                Text(errorMessage)
-                    .font(.appSecondary)
-                    .foregroundStyle(Color.sDanger)
+                statusError(errorMessage)
             }
 
-            groupCard
+            nodeSelectionCard
+            nodesCard
         }
-        .padding(Spacing.lg)
+        .padding(.horizontal, Spacing.screen)
+        .padding(.vertical, Spacing.screen)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.sCanvas)
         .task { await refreshLoop() }
     }
 
-    private var groupCard: some View {
-        Card(title: "Failover group (urltest)") {
+    private func statusError(_ message: String) -> some View {
+        HStack(spacing: Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.sDanger)
+            Text(message)
+                .font(.appSecondary)
+                .foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.sDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(Color.sDanger.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Automatic selection
+
+    private var autoBinding: Binding<Bool> {
+        Binding(
+            get: { group.available && group.auto },
+            set: { on in
+                guard group.available else { return }
+                if on {
+                    select("auto")
+                } else if let effective = group.members.first(where: { $0.tag == group.selected }) {
+                    // Turning Auto off pins the member that is currently effective.
+                    select(effective.tag)
+                }
+            }
+        )
+    }
+
+    private var nodeSelectionCard: some View {
+        Card {
+            HStack(alignment: .center, spacing: Spacing.md) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: Spacing.sm) {
+                        Text("Automatic selection")
+                            .font(.appHeading)
+                            .foregroundStyle(Color.sText)
+                        if group.available, group.auto {
+                            Badge(text: "Auto mode", tone: .ok)
+                        }
+                    }
+                    Text(
+                        group.available
+                            ? (group.auto
+                                ? "Active — the lowest-latency reachable node is chosen automatically."
+                                : "Automatic selection is off. Turn it on or pick a node below.")
+                            : "Single-server mode — no failover group configured."
+                    )
+                    .font(.appSecondary)
+                    .foregroundStyle(Color.sTextDim)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                if pendingTag == "auto" {
+                    ProgressView().controlSize(.small)
+                }
+                Toggle("Automatic selection", isOn: autoBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(Color.sPrimary)
+                    .disabled(!group.available || pendingTag != nil)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Nodes
+
+    private var filteredMembers: [ProxyGroupMember] {
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return group.members }
+        return group.members.filter {
+            $0.name.localizedCaseInsensitiveContains(query)
+                || $0.tag.localizedCaseInsensitiveContains(query)
+                || "\($0.index)".localizedCaseInsensitiveContains(query)
+        }
+    }
+
+    private var nodesCard: some View {
+        Card(title: "Available nodes") {
             Badge(text: statusBadgeText, tone: .accent)
         } content: {
             if !group.available {
@@ -63,64 +139,46 @@ struct ProxiesScreen: View {
                     symbol: "network.slash"
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if group.members.isEmpty {
-                EmptyState(text: "No latency data yet. Enable Proxy/VPN mode with the Clash API on.", symbol: "gauge")
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List {
-                    autoRow
-                        .listRowBackground(Color.clear)
-                    ForEach(group.members) { member in
-                        ProxyMemberRow(
-                            member: member,
-                            isEffective: member.tag == group.selected,
-                            isAuto: group.auto,
-                            isPending: pendingTag == member.tag,
-                            disabled: pendingTag != nil,
-                            maxDelay: maxDelay
-                        ) {
-                            select(member.tag)
+                VStack(alignment: .leading, spacing: Spacing.md) {
+                    SearchField("Filter by name or tag", text: $searchText)
+                        .frame(maxWidth: 492)
+
+                    if group.members.isEmpty {
+                        EmptyState(
+                            text: "No latency data yet. Enable Proxy/VPN mode with the Clash API on.",
+                            symbol: "gauge"
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if filteredMembers.isEmpty {
+                        EmptyState(text: "No nodes match your search.", symbol: "magnifyingglass")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List {
+                            ForEach(filteredMembers) { member in
+                                ProxyMemberRow(
+                                    member: member,
+                                    isEffective: member.tag == group.selected,
+                                    isAuto: group.auto,
+                                    isPending: pendingTag == member.tag,
+                                    disabled: pendingTag != nil,
+                                    maxDelay: maxDelay
+                                ) {
+                                    select(member.tag)
+                                }
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(EdgeInsets(top: 3, leading: 0, bottom: 3, trailing: 0))
+                            }
                         }
-                        .listRowBackground(Color.clear)
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
                     }
                 }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
         .frame(maxHeight: .infinity)
-    }
-
-    /// "restore automatic urltest selection", pinned above the member list.
-    /// Marked active when `group.auto` is true — auto MODE being in effect,
-    /// independent of which member it currently resolves to (that's the
-    /// matching member row's own "Active" mark via `isEffective`).
-    private var autoRow: some View {
-        Button {
-            select("auto")
-        } label: {
-            HStack(spacing: Spacing.md) {
-                HStack(spacing: Spacing.sm) {
-                    StatusDot(on: group.auto)
-                    Image(systemName: "wand.and.stars")
-                        .foregroundStyle(Color.sTextDim)
-                    Text("Auto")
-                        .font(.appBody)
-                        .foregroundStyle(Color.sText)
-                    if group.auto {
-                        Badge(text: "Auto mode", tone: .ok)
-                    }
-                }
-                Spacer()
-                if pendingTag == "auto" {
-                    ProgressView().controlSize(.small)
-                }
-            }
-            .padding(.vertical, Spacing.xs)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(pendingTag != nil)
     }
 
     private var maxDelay: Int {
@@ -132,6 +190,8 @@ struct ProxiesScreen: View {
         let tag = group.selected.isEmpty ? "—" : group.selected
         return group.auto ? "auto · \(tag)" : "pinned · \(tag)"
     }
+
+    private static let minScaleMs = 300
 
     // MARK: - Actions
 
@@ -164,9 +224,6 @@ struct ProxiesScreen: View {
         }
     }
 
-    /// Pins the group to `tag` ("auto" restores automatic selection).
-    /// Reflects the result immediately by reloading on success; a failure is
-    /// surfaced inline, the way KeysScreen reports its own mutation errors.
     private func select(_ tag: String) {
         guard pendingTag == nil else { return }
         pendingTag = tag
@@ -183,14 +240,9 @@ struct ProxiesScreen: View {
     }
 }
 
-/// One failover-group member: index + name (e.g. "9 · Finland 🇫🇮"), the raw
-/// tag kept as a tooltip for debugging, a latency gauge, and a click target
-/// that pins the group to this server. Two independent marks distinguish
-/// "this is the currently effective server" (`isEffective`) from "the group
-/// is in auto mode right now" (`isAuto`) — a pinned member and an
-/// auto-selected member can both be the effective one, and conflating them
-/// (auto happening to pick proxy-8 vs. the user pinning proxy-8) was the
-/// whole ambiguity this feature exists to remove.
+/// One failover-group member. `isEffective` marks the currently selected
+/// server; `isAuto` distinguishes automatic urltest selection from a pinned
+/// choice.
 private struct ProxyMemberRow: View {
     let member: ProxyGroupMember
     let isEffective: Bool
@@ -200,51 +252,67 @@ private struct ProxyMemberRow: View {
     let maxDelay: Int
     let onSelect: () -> Void
 
-    private static let minScaleMs = 300
-
     var body: some View {
         Button(action: onSelect) {
             HStack(alignment: .center, spacing: Spacing.md) {
-                HStack(spacing: Spacing.sm) {
+                ZStack {
+                    Circle()
+                        .fill(isEffective ? Color.sPrimary : Color.sBorder)
+                        .frame(width: 17, height: 17)
                     if isEffective {
-                        StatusDot(on: true)
-                    }
-                    Text("\(member.index) · \(member.name)")
-                        .font(.appBody)
-                        .foregroundStyle(Color.sText)
-                        .help(member.tag)
-                    if isEffective {
-                        Badge(text: "Active", tone: .ok)
-                    }
-                    if isEffective, !isAuto {
-                        Badge(text: "Pinned", tone: .accent)
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 7, height: 7)
                     }
                 }
-                .frame(minWidth: 200, alignment: .leading)
+                .accessibilityHidden(true)
 
-                Gauge(value: gaugeValue, in: 0...Double(max(Self.minScaleMs, maxDelay))) {
-                    EmptyView()
-                } currentValueLabel: {
-                    Text(delayLabel)
-                        .font(.appBody.monospacedDigit())
-                        .foregroundStyle(Color.sTextDim)
+                Text("\(member.index) · \(member.name)")
+                    .font(.appBody.weight(.medium))
+                    .foregroundStyle(Color.sText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(member.tag)
+
+                if isEffective {
+                    Badge(text: "Selected", tone: .accent)
+                    if !isAuto {
+                        Badge(text: "Pinned", tone: .dim)
+                    }
                 }
-                .gaugeStyle(.accessoryLinearCapacity)
-                .tint(tint)
+
+                Spacer(minLength: 8)
 
                 if isPending {
                     ProgressView().controlSize(.small)
                 }
+
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(latencyTone.color)
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    Text(delayLabel)
+                        .font(.appSecondary.monospacedDigit())
+                        .foregroundStyle(latencyTone.color)
+                        .lineLimit(1)
+                }
             }
-            .padding(.vertical, Spacing.xs)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isEffective ? Color.sSelected : Color.clear,
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
-    }
-
-    private var gaugeValue: Double {
-        Double(Swift.max(0, member.delay))
+        .opacity(disabled && !isPending ? 0.65 : 1)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isEffective ? .isSelected : [])
     }
 
     private var delayLabel: String {
@@ -252,12 +320,21 @@ private struct ProxyMemberRow: View {
         return member.delay > 0 ? "\(member.delay) ms" : "timeout"
     }
 
-    /// Thresholds follow the same bands as gui/frontend/src/entities/proxy/
-    /// ui/LatencyBar.tsx's delayColorClass.
-    private var tint: Color {
-        if member.delay <= 0 { return .sDanger }
-        if member.delay < 150 { return .sOk }
-        if member.delay < 350 { return .sWarn }
-        return .sDanger
+    private var accessibilityLabel: String {
+        var parts = ["\(member.index) \(member.name)", delayLabel]
+        if isEffective { parts.append(isAuto ? "Selected by auto mode" : "Selected, pinned") }
+        return parts.joined(separator: ", ")
+    }
+
+    private var gaugeValue: Double {
+        Double(Swift.max(0, member.delay))
+    }
+
+    private var latencyTone: Tone {
+        if let error = member.error, !error.isEmpty { return .danger }
+        if member.delay <= 0 { return .warn }
+        if member.delay < 150 { return .ok }
+        if member.delay < 350 { return .warn }
+        return .danger
     }
 }

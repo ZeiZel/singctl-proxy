@@ -83,6 +83,7 @@ struct SingctlApp: App {
                 }
         }
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1120, height: 760)
     }
 }
 #endif
@@ -103,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var prefsCancellable: AnyCancellable?
+    private var appearanceCancellable: AnyCancellable?
     private let log = OSLog(subsystem: "com.singctl.proxy", category: "tray")
     private var windowObservers: [NSObjectProtocol] = []
 
@@ -120,6 +122,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.setMenuBarItemVisible(show)
             }
 
+        // Apply System/Light/Dark immediately across the main window and the
+        // menu-bar popover (NSApp.appearance covers AppKit + dynamic NSColors;
+        // AppTheme also injects SwiftUI's preferredColorScheme when explicit).
+        applyAppearance(AppPreferences.shared.appearanceMode)
+        appearanceCancellable = AppPreferences.shared.$appearanceMode
+            .sink { [weak self] mode in
+                self?.applyAppearance(mode)
+            }
+
         // Start the poll loop here (app launch), NOT on the window's
         // .onAppear — the menu-bar item is always present even when the
         // window is closed, and its mode toggle/live status read
@@ -129,6 +140,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         // .onAppear calling it too (common case: window open at launch) is
         // harmless.
         store.start()
+    }
+
+    private func applyAppearance(_ mode: AppAppearance) {
+        switch mode {
+        case .system:
+            NSApp.appearance = nil
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
     }
 
     /// Creates or tears down the `NSStatusItem` to match the "show menu-bar
@@ -164,7 +186,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// it — so left-clicks keep triggering `statusItemClicked` instead of
     /// always opening a menu.
     private func showMenu(on button: NSStatusBarButton) {
-        let currentMode = store.status.mode.isEmpty ? "off" : store.status.mode
+        let presentation = store.modePresentation
+        let currentMode: String? = {
+            guard case .active(let mode) = presentation else { return nil }
+            return mode
+        }()
 
         let menu = NSMenu()
         for (mode, title) in [("off", "Off"), ("proxy", "Proxy"), ("vpn", "VPN")] {
@@ -173,6 +199,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             item.representedObject = mode
             item.state = (mode == currentMode) ? .on : .off
             menu.addItem(item)
+        }
+        if case .offline = presentation {
+            let unavailable = NSMenuItem(title: "Mode unavailable — daemon offline", action: nil, keyEquivalent: "")
+            unavailable.isEnabled = false
+            menu.addItem(unavailable)
         }
 
         menu.addItem(.separator())
@@ -301,87 +332,154 @@ struct RootView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        HStack(spacing: 0) {
             SidebarView(selection: $navigation.selection)
-        } detail: {
             DetailView(section: navigation.selection ?? .dashboard)
-        }
-        .containerBackground(for: .window) {
-            Color.sBg
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(Color.sCanvas)
         }
         .environmentObject(navigation)
+        .environment(\.navigationModel, navigation)
+        .background(Color.sCanvas)
+        .containerBackground(for: .window) {
+            Color.sCanvas
+        }
     }
 }
 
-/// The navigation rail: "singctl" wordmark + live `StatusDot` up top, the
-/// sections in the middle, and a "daemon connected/offline" footer bound to
-/// `LiveStore.daemonRunning`.
+/// Custom 218 pt navigation rail: app mark + wordmark, grouped sections,
+/// selected tint, daemon status/version footer and the existing offline
+/// start-daemon controls.
 private struct SidebarView: View {
     @EnvironmentObject private var store: LiveStore
     @Binding var selection: Section?
 
     #if !APPSTORE
-    // "Start daemon" state — see startDaemonControls below. Dev-ID only: the
-    // App Store build has no root LaunchDaemon to start (it drives a
-    // sandboxed NEPacketTunnelProvider instead).
     @State private var isStartingDaemon = false
     @State private var startDaemonMessage: String?
     #endif
 
     var body: some View {
-        List(selection: $selection) {
-            SwiftUI.Section {
-                ForEach(Section.allCases) { section in
-                    // Explicit HStack keeps the symbol and title alignment
-                    // consistent while still using the app's semantic font.
-                    HStack(spacing: Spacing.sm) {
-                        Image(systemName: section.symbol)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(Color.sTextDim)
-                            .frame(width: 20)
-                        Text(section.title)
-                            .font(.appBody)
+        VStack(alignment: .leading, spacing: 0) {
+            brandHeader
+
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(Section.sidebarGroups.enumerated()), id: \.element.id) { index, group in
+                    Text(group.title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .tracking(1.1)
+                        .foregroundStyle(Color.sTextDim)
+                        .padding(.horizontal, 24)
+                        .padding(.top, index == 0 ? 0 : 30)
+                        .padding(.bottom, 8)
+                        .accessibilityAddTraits(.isHeader)
+
+                    VStack(spacing: 4) {
+                        ForEach(group.sections) { section in
+                            sidebarItem(section)
+                        }
                     }
-                    .tag(section)
                 }
-            } header: {
-                HStack(spacing: Spacing.sm) {
-                    StatusDot(on: store.daemonRunning)
-                    Text("singctl")
-                        .font(.appHeadline)
-                        .foregroundStyle(Color.sText)
-                }
-                .padding(.bottom, Spacing.xs)
-                .textCase(nil)
             }
+            .padding(.bottom, Spacing.md)
+
+            Spacer(minLength: 12)
+
+            Divider()
+                .overlay(Color.sBorder)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 14)
+
+            footer
+                .padding(.horizontal, 20)
+                .padding(.bottom, 20)
         }
-        .listStyle(.sidebar)
-        .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
-        .safeAreaInset(edge: .bottom) {
-            VStack(alignment: .leading, spacing: Spacing.xs) {
-                Text(store.daemonRunning ? "daemon connected" : "daemon offline")
-                    .font(.appSecondary)
-                    .foregroundStyle(store.daemonRunning ? Color.sOk : Color.sTextFaint)
+        .frame(width: 218)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(Color.sSidebar)
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(Color.sBorder)
+                .frame(width: 1)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var brandHeader: some View {
+        HStack(spacing: 11) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.sPrimary)
+                Image(systemName: "waveform")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Color.white)
+            }
+            .frame(width: 34, height: 34)
+            .accessibilityHidden(true)
+
+            Text("Singctl")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Color.sText)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 60)
+        .padding(.bottom, 30)
+    }
+
+    private func sidebarItem(_ section: Section) -> some View {
+        let isSelected = selection == section
+        return Button {
+            selection = section
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: section.symbol)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.sAccent : Color.sTextDim)
+                    .frame(width: 18)
+                Text(section.title)
+                    .font(.system(size: 14, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Color.sAccent : Color.sText)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected ? Color.sSelected : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .accessibilityLabel(section.title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var footer: some View {
+        HStack(alignment: .top, spacing: 8) {
+            StatusDot(on: store.daemonRunning, size: 9)
+                .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(store.daemonRunning ? "Daemon running" : "Daemon offline")
+                    .font(.appSecondary.weight(.medium))
+                    .foregroundStyle(store.daemonRunning ? Color.sText : Color.sTextDim)
+                Text("Version \(Bundle.main.appVersion)")
+                    .font(.appCaption)
+                    .foregroundStyle(Color.sTextDim)
                 #if !APPSTORE
                 if !store.daemonRunning {
                     startDaemonControls
+                        .padding(.top, 2)
                 }
                 #endif
-                Text("singctl v\(Bundle.main.appVersion)")
-                    .font(.appCaption)
-                    .foregroundStyle(Color.sTextFaint)
             }
-            .padding(Spacing.sm)
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     #if !APPSTORE
-    /// Shown only while `!store.daemonRunning`: either a "Start daemon"
-    /// button (plist installed — offer to bootstrap it, with an
-    /// administrator-privileges prompt) or a plain "not installed" message
-    /// pointing at the installer when it isn't (a start attempt with no
-    /// plist cannot work, so don't offer one — see DaemonLauncher.swift).
     @ViewBuilder
     private var startDaemonControls: some View {
         if DaemonLauncher.isInstalled() {
@@ -393,20 +491,16 @@ private struct SidebarView: View {
             Text("Daemon not installed — run the installer (see docs/macos.md).")
                 .font(.appCaption)
                 .foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
         }
         if let startDaemonMessage {
             Text(startDaemonMessage)
                 .font(.appCaption)
                 .foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// Bootstraps the LaunchDaemon under an administrator-privileges prompt,
-    /// then re-runs discovery (`LiveStore.refreshAfterMutation()` calls
-    /// `Backend.status()`, which re-resolves `InstanceDiscovery` from disk on
-    /// every call) so the UI recovers without a relaunch. The user cancelling
-    /// the prompt is a normal outcome, not an error — see
-    /// `DaemonLauncherError.cancelled`'s doc comment.
     private func startDaemon() {
         isStartingDaemon = true
         startDaemonMessage = nil
@@ -484,13 +578,39 @@ private struct MenuBarContentView: View {
         )
     }
 
+    private var presentationTone: Color {
+        switch store.modePresentation {
+        case .switching:
+            return .sWarn
+        case .active(let mode):
+            switch mode {
+            case "vpn": return .sOk
+            case "proxy": return .sAccent
+            default: return .sTextDim
+            }
+        case .offline, .unknown:
+            return .sTextDim
+        }
+    }
+
+    private var presentation: ModePresentation { store.modePresentation }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.md) {
-            HStack(spacing: Spacing.sm) {
-                StatusDot(on: store.daemonRunning)
-                Text(store.daemonRunning ? "Daemon running" : "Daemon offline")
-                    .font(.appSecondary.weight(.medium))
-                    .foregroundStyle(Color.sText)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: Spacing.sm) {
+                    StatusDot(on: store.daemonRunning)
+                    Text(store.daemonRunning ? "Daemon running" : "Daemon offline")
+                        .font(.appSecondary.weight(.medium))
+                        .foregroundStyle(Color.sText)
+                }
+                Text(presentation.title)
+                    .font(.appSecondary.weight(.semibold))
+                    .foregroundStyle(presentationTone)
+                Text(presentation.scope)
+                    .font(.appCaption)
+                    .foregroundStyle(Color.sTextDim)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             #if !APPSTORE
@@ -501,7 +621,23 @@ private struct MenuBarContentView: View {
 
             VStack(alignment: .leading, spacing: Spacing.xs) {
                 Text("MODE").font(.appCaption).foregroundStyle(Color.sTextDim)
-                SegmentedControl(options: modeOptions, selection: modeBinding, disabled: isApplyingMode)
+                if case .offline = presentation {
+                    Text("Mode unavailable while the daemon is offline.")
+                        .font(.appCaption)
+                        .foregroundStyle(Color.sTextDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    SegmentedControl(
+                        options: modeOptions,
+                        selection: modeBinding,
+                        disabled: isApplyingMode || store.hasPendingModeChange
+                    )
+                    if store.hasPendingModeChange {
+                        Text("Waiting for confirmation…")
+                            .font(.appCaption)
+                            .foregroundStyle(Color.sWarn)
+                    }
+                }
                 if let modeError {
                     Text(modeError).font(.appCaption).foregroundStyle(Color.sDanger)
                 }
@@ -519,7 +655,7 @@ private struct MenuBarContentView: View {
         }
         .padding(Spacing.md)
         .frame(width: 240)
-        .background(.regularMaterial)
+        .background(Color.sCanvas)
     }
 
     private func applyMode(_ mode: String) {

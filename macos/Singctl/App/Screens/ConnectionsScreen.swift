@@ -62,8 +62,8 @@ struct ConnectionsScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.lg) {
-                SectionHeader(title: "Connections", subtitle: subtitle) {
+            VStack(alignment: .leading, spacing: Spacing.cardGap) {
+                SectionHeader(title: "Connections", subtitle: "Inspect traffic by app and destination") {
                     AppButton("Refresh", kind: .ghost, icon: "arrow.clockwise", isLoading: isRefreshing) {
                         refreshNow()
                     }
@@ -73,10 +73,11 @@ struct ConnectionsScreen: View {
                 summarySection
                 firewallSection
             }
-            .padding(Spacing.lg)
+            .padding(.horizontal, Spacing.screen)
+            .padding(.vertical, Spacing.screen)
         }
+        .background(Color.sCanvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .searchable(text: $filter, prompt: "Filter by app / host / rule")
         .task { await refreshLoop() }
     }
 
@@ -98,10 +99,12 @@ struct ConnectionsScreen: View {
         Card(title: "Live connections") {
             Badge(text: "\(payload.rows?.count ?? 0) active", tone: badgeTone)
         } content: {
-            VStack(alignment: .leading, spacing: Spacing.sm) {
+            VStack(alignment: .leading, spacing: Spacing.md) {
                 if let connectionsError {
                     Text(connectionsError).font(.appSecondary).foregroundStyle(Color.sDanger)
                 }
+                SearchField("Filter by app, host or rule", text: $filter)
+                    .frame(maxWidth: 492)
                 if payload.state != .active {
                     stateEmptyState
                 } else if displayRows.isEmpty {
@@ -408,8 +411,12 @@ struct ConnectionsScreen: View {
 
             HStack(spacing: Spacing.sm) {
                 TextField(matchValuePlaceholder, text: $newMatchValue)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.large)
+                    .textFieldStyle(.plain)
+                    .font(.appSecondary)
+                    .foregroundStyle(Color.sText)
+                    .padding(.horizontal, 10)
+                    .frame(height: 36)
+                    .softFieldSurface()
                     .disabled(isAddingRule)
                     .onSubmit { submitNewRule() }
                 AppButton(

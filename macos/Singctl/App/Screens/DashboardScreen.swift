@@ -1,13 +1,8 @@
 // DashboardScreen.swift
 //
-// The flagship screen — reference implementation for how a screen wires up
-// to `LiveStore` (read-only live state) and `Backend` (verb calls) via the
-// environment:
-//   @EnvironmentObject private var store: LiveStore
-//   @Environment(\.backend) private var backend
-//
-// Layout: warning banner (daemon offline) -> mode switch -> stat grid ->
-// traffic chart. Status badges live in the toolbar next to the native title.
+// The flagship screen: routing mode card (active mode, scope, mode switch,
+// selected node) + traffic card (four live stats, two-tone chart) + quick
+// links. Live state comes from `LiveStore`/`Backend`; all values are real.
 
 import SwiftUI
 import Charts
@@ -15,24 +10,15 @@ import Charts
 struct DashboardScreen: View {
     @EnvironmentObject private var store: LiveStore
     @Environment(\.backend) private var backend
+    @Environment(\.navigationModel) private var navigation
 
     @State private var isApplyingMode = false
     @State private var modeError: String?
+    @State private var isRefreshing = false
 
-    /// F6 item 3's fix: the traffic empty state used to say "Enable the
-    /// Clash API in Settings" purely from `store.trafficSamples.isEmpty`,
-    /// which could show even when Settings already had it on (e.g. no mode
-    /// running, or the API unreachable) — the exact contradiction reported.
-    /// Polled independently of `LiveStore` from the same CONNECTIONS control
-    /// verb ConnectionsScreen reads (see Backend.connectionsDetail's doc
-    /// comment), so the two screens read one shared `state` and can no
-    /// longer disagree about which is true.
+    /// Independently polled from the same CONNECTIONS verb ConnectionsScreen
+    /// reads, so the traffic empty state can never contradict Settings.
     @State private var connectionsState: ConnectionsPayload = .empty
-    /// Set only when `backend.connectionsDetail()` itself throws (the App
-    /// Store `TunnelBackend` reports "unsupported" rather than faking a
-    /// state — see TunnelBackend.swift) — distinct from any of
-    /// `ConnectionsState`'s cases, so this build gets an honest message
-    /// instead of being misread as "no mode running."
     @State private var connectionsStateError: String?
 
     private let modeOptions: [SegmentedOption<String>] = [
@@ -43,86 +29,196 @@ struct DashboardScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: Spacing.xl) {
-                SectionHeader(title: "Dashboard", subtitle: "Live routing status and traffic")
-                if !store.daemonRunning {
-                    Card {
-                        Label(
-                            "The singctl daemon is not running. Start it, then this dashboard connects automatically.",
-                            systemImage: "exclamationmark.triangle.fill"
-                        )
-                        .font(.appBody)
-                        .foregroundStyle(Color.sWarn)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: Spacing.cardGap) {
+                SectionHeader(title: "Dashboard", subtitle: "Routing and live traffic") {
+                    HStack(spacing: Spacing.sm) {
+                        if store.status.ciscoActive {
+                            Badge(text: "Cisco active", tone: .warn, dot: true)
+                        }
+                        if !store.daemonRunning {
+                            Badge(text: "Offline", tone: .danger, dot: true)
+                        }
+                        AppButton(
+                            "Refresh", kind: .ghost, icon: "arrow.clockwise",
+                            isLoading: isRefreshing
+                        ) {
+                            refreshNow()
+                        }
+                        .keyboardShortcut("r", modifiers: .command)
                     }
                 }
 
-                modeSection
-                statGrid
-                trafficSection
-            }
-            .padding(Spacing.lg)
-        }
-        .task { await connectionsStatePollLoop() }
-        .toolbar {
-            // `sharedBackgroundVisibility(.hidden)` drops the system glass
-            // capsule the toolbar would otherwise draw behind each item, so
-            // the `Badge` pill is the only chrome around the status.
-            if store.status.ciscoActive {
-                ToolbarItem {
-                    Badge(text: "Cisco active", tone: .warn)
+                if !store.daemonRunning {
+                    offlineBanner
                 }
-                .sharedBackgroundVisibility(.hidden)
+
+                routingCard
+                trafficCard
+                quickLinks
             }
-            ToolbarItem {
-                Badge(
-                    text: store.daemonRunning ? "Running" : "Offline",
-                    tone: store.daemonRunning ? .ok : .danger,
-                    dot: true
-                )
+            .padding(.horizontal, Spacing.screen)
+            .padding(.vertical, Spacing.screen)
+        }
+        .background(Color.sCanvas)
+        .task { await connectionsStatePollLoop() }
+    }
+
+    private var offlineBanner: some View {
+        HStack(spacing: Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.sWarn)
+            Text("The singctl daemon is not running. Start it, then this dashboard connects automatically.")
+                .font(.appSecondary)
+                .foregroundStyle(Color.sWarn)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(Color.sPanel, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(Color.sBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: - Routing mode card
+
+    private var routingCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 0) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: Spacing.md) {
+                        modeSummary
+                        Spacer(minLength: 12)
+                        modeControl.frame(width: 294)
+                    }
+                    VStack(alignment: .leading, spacing: Spacing.md) {
+                        modeSummary
+                        modeControl.frame(maxWidth: .infinity)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if let modeError {
+                    Text(modeError)
+                        .font(.appSecondary)
+                        .foregroundStyle(Color.sDanger)
+                        .padding(.top, Spacing.sm)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Divider()
+                    .overlay(Color.sBorder)
+                    .padding(.vertical, Spacing.md)
+
+                selectedNodeRow
             }
-            .sharedBackgroundVisibility(.hidden)
         }
     }
 
-    // MARK: - Mode switch
-
-    private var modeSection: some View {
-        Card(title: "Mode") {
-            VStack(alignment: .leading, spacing: Spacing.md) {
-                SegmentedControl(options: modeOptions, selection: modeBinding, disabled: isApplyingMode)
-
-                if let modeError {
-                    Text(modeError).font(.appBody).foregroundStyle(Color.sDanger)
-                }
-
-                HStack(spacing: Spacing.sm) {
-                    Text("Selected node")
-                        .font(.appSecondary)
-                        .foregroundStyle(Color.sTextDim)
-                    Spacer()
-                    Text(selectedNodeLabel)
-                        .font(.appBody)
-                        .foregroundStyle(Color.sText)
-                        .monospacedDigit()
-                }
+    @ViewBuilder
+    private var modeControl: some View {
+        if case .offline = modePresentation {
+            HStack(spacing: Spacing.sm) {
+                Image(systemName: "wifi.slash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.sTextDim)
+                Text("Mode unavailable while the daemon is offline")
+                    .font(.appSecondary.weight(.medium))
+                    .foregroundStyle(Color.sTextDim)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 43)
+            .background(Color.sSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.sBorder, lineWidth: 1)
+            )
+        } else {
+            SegmentedControl(
+                options: modeOptions,
+                selection: modeBinding,
+                disabled: isApplyingMode || store.hasPendingModeChange
+            )
+        }
+    }
+
+    private var modeSummary: some View {
+        HStack(spacing: Spacing.md) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(modeTint.opacity(0.14))
+                Image(systemName: modeSymbol)
+                    .font(.system(size: 21, weight: .semibold))
+                    .foregroundStyle(modeTint)
+            }
+            .frame(width: 54, height: 54)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(modeTitle)
+                    .font(.appHeading)
+                    .foregroundStyle(Color.sText)
+                Text(modeScope)
+                    .font(.appSecondary)
+                    .foregroundStyle(Color.sTextDim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var modeValue: String {
+        store.status.mode.isEmpty ? "off" : store.status.mode
+    }
+
+    private var modePresentation: ModePresentation { store.modePresentation }
+
+    private var modeTitle: String { modePresentation.title }
+
+    private var modeScope: String { modePresentation.scope }
+
+    private var modeSymbol: String {
+        switch modePresentation {
+        case .offline:
+            return "wifi.slash"
+        case .switching:
+            return "arrow.triangle.2.circlepath"
+        case .unknown:
+            return "questionmark.circle"
+        case .active(let mode):
+            switch mode {
+            case "vpn": return "shield.lefthalf.filled"
+            case "proxy": return "bolt.horizontal.fill"
+            default: return "power"
+            }
+        }
+    }
+
+    private var modeTint: Color {
+        switch modePresentation {
+        case .offline, .unknown:
+            return .sTextDim
+        case .switching:
+            return .sWarn
+        case .active(let mode):
+            switch mode {
+            case "vpn": return .sOk
+            case "proxy": return .sAccent
+            default: return .sTextDim
+            }
         }
     }
 
     private var modeBinding: Binding<String> {
         Binding(
-            get: { store.status.mode.isEmpty ? "off" : store.status.mode },
+            get: { modeValue },
             set: applyMode
         )
     }
 
     private func applyMode(_ mode: String) {
         guard !isApplyingMode else { return }
-        // VPN mode reroutes ALL system traffic, not just proxy-aware apps —
-        // ask first, unless the user turned that confirmation off in
-        // Settings → General (see AppPreferences.swift).
+        // VPN mode reroutes ALL system traffic, not just proxy-aware apps.
         if mode == "vpn", !AppPreferences.shared.confirmVPNSwitch() {
             return
         }
@@ -143,58 +239,192 @@ struct DashboardScreen: View {
         }
     }
 
-    private var selectedNodeLabel: String {
+    private var selectedNodeRow: some View {
+        HStack(alignment: .center, spacing: Spacing.sm) {
+            Text("Selected node")
+                .font(.appSecondary)
+                .foregroundStyle(Color.sTextDim)
+            Text(selectedNodeName)
+                .font(.appBody.weight(.semibold))
+                .foregroundStyle(Color.sText)
+                .lineLimit(1)
+            if let nodeStatus = selectedNodeStatus {
+                Circle()
+                    .fill(nodeStatus.tone.color)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(nodeStatus.text)
+                    .font(.appSecondary)
+                    .foregroundStyle(nodeStatus.tone.color)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                navigation?.selection = .proxies
+            } label: {
+                HStack(spacing: 4) {
+                    Text("Change node")
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                }
+                .font(.appSecondary.weight(.medium))
+                .foregroundStyle(Color.sAccent)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(navigation == nil)
+            .accessibilityLabel("Change node")
+        }
+    }
+
+    private var selectedLatencyRow: LatencyRow? {
+        store.latency.rows.first(where: { $0.selected })
+    }
+
+    private var selectedNodeName: String {
         guard let row = store.latency.rows.first(where: { $0.selected }) else {
             return store.latency.selected.isEmpty ? "—" : store.latency.selected
         }
-		if let error = row.error, !error.isEmpty { return "\(row.tag) · \(error)" }
-		return row.delay > 0 ? "\(row.tag) · \(row.delay) ms" : "\(row.tag) · timeout"
+        return row.tag
     }
 
-    // MARK: - Stat grid
+    /// Node latency is only presented as current while the daemon is online
+    /// and no mode change is awaiting confirmation.
+    private var selectedNodeStatus: (text: String, tone: Tone)? {
+        switch modePresentation {
+        case .offline:
+            return ("Unavailable", .dim)
+        case .switching:
+            return ("Updating…", .warn)
+        case .unknown:
+            return ("Unavailable", .dim)
+        case .active:
+            guard let row = selectedLatencyRow else { return nil }
+            if let error = row.error, !error.isEmpty { return (error, .danger) }
+            if row.delay <= 0 { return ("timeout", .warn) }
+            let tone: Tone = row.delay < 150 ? .ok : (row.delay < 350 ? .warn : .danger)
+            return ("\(row.delay) ms", tone)
+        }
+    }
+
+    // MARK: - Traffic card
+
+    private var connectionsTarget: Section? {
+        #if APPSTORE
+        return nil
+        #else
+        return .connections
+        #endif
+    }
+
+    private var telemetryBadge: (text: String, tone: Tone)? {
+        switch modePresentation {
+        case .offline:
+            return ("Stale · offline", .dim)
+        case .switching:
+            return ("Updating…", .warn)
+        case .unknown:
+            return ("Stale", .dim)
+        case .active:
+            return nil
+        }
+    }
 
     private var lastSample: (up: Double, down: Double)? { store.trafficSamples.last }
 
-    private var statGrid: some View {
-        Card(title: "Traffic Stats") {
+    private var trafficCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: Spacing.sm) {
+                    Text("Traffic")
+                        .font(.appHeading)
+                        .foregroundStyle(Color.sText)
+                    if let telemetryBadge {
+                        Badge(text: telemetryBadge.text, tone: telemetryBadge.tone)
+                    }
+                    Spacer()
+                    Button {
+                        if let target = connectionsTarget {
+                            navigation?.selection = target
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("View connections")
+                            Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                        }
+                        .font(.appSecondary.weight(.medium))
+                        .foregroundStyle(Color.sAccent)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(navigation == nil || connectionsTarget == nil)
+                }
+
+                statsRow
+                    .padding(.top, 18)
+                    .opacity(store.telemetryIsStale ? 0.55 : 1)
+
+                if store.trafficSamples.isEmpty {
+                    trafficEmptyState
+                        .padding(.top, 12)
+                } else {
+                    TrafficChart(samples: store.trafficSamples, isStale: store.telemetryIsStale)
+                        .padding(.top, 14)
+                        .opacity(store.telemetryIsStale ? 0.55 : 1)
+                }
+            }
+        }
+    }
+
+    private var statsRow: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: Spacing.md) {
+                trafficStat("Download", ByteFormat.rate(lastSample?.down ?? 0), tone: .ok)
+                statDivider
+                trafficStat("Upload", ByteFormat.rate(lastSample?.up ?? 0), tone: .upload)
+                statDivider
+                trafficStat("Total down", ByteFormat.bytes(store.totalDown), tone: .default)
+                statDivider
+                trafficStat("Total up", ByteFormat.bytes(store.totalUp), tone: .default)
+            }
             Grid(alignment: .topLeading, horizontalSpacing: Spacing.xl, verticalSpacing: Spacing.md) {
                 GridRow {
-                    StatTile(label: "Upload rate", value: ByteFormat.rate(lastSample?.up ?? 0), tone: .accent)
-                    StatTile(label: "Download rate", value: ByteFormat.rate(lastSample?.down ?? 0), tone: .ok)
+                    trafficStat("Download", ByteFormat.rate(lastSample?.down ?? 0), tone: .ok)
+                    trafficStat("Upload", ByteFormat.rate(lastSample?.up ?? 0), tone: .upload)
                 }
                 GridRow {
-                    StatTile(label: "Total up", value: ByteFormat.bytes(store.totalUp))
-                    StatTile(label: "Total down", value: ByteFormat.bytes(store.totalDown))
+                    trafficStat("Total down", ByteFormat.bytes(store.totalDown), tone: .default)
+                    trafficStat("Total up", ByteFormat.bytes(store.totalUp), tone: .default)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Traffic chart
-
-    private var trafficSection: some View {
-        Card(title: "Traffic") {
-            Badge(
-                text: store.trafficSamples.isEmpty ? "No traffic sample yet" : "Live traffic",
-                tone: .accent
-            )
-        } content: {
-            if store.trafficSamples.isEmpty {
-                trafficEmptyState
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            } else {
-                TrafficChart(samples: store.trafficSamples)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+    private func trafficStat(_ label: String, _ value: String, tone: Tone) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label)
+                .font(.appCaption)
+                .foregroundStyle(Color.sTextDim)
+            Text(value)
+                .font(.appValue)
+                .foregroundStyle(tone == .default ? Color.sText : tone.color)
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
         }
+        .frame(minWidth: 118, maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
     }
 
-    /// Driven by `connectionsState.state` — the same CONNECTIONS field
-    /// ConnectionsScreen's own empty state reads (see this screen's
-    /// `connectionsState` doc comment) — instead of guessing from
-    /// `trafficSamples.isEmpty` alone, so this can never again tell the user
-    /// to enable a Clash API that Settings already shows enabled.
+    private var statDivider: some View {
+        Rectangle()
+            .fill(Color.sBorder)
+            .frame(width: 1, height: 50)
+            .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     private var trafficEmptyState: some View {
         if let connectionsStateError {
@@ -202,34 +432,104 @@ struct DashboardScreen: View {
         } else {
             switch connectionsState.state {
             case .noMode:
-                EmptyState(text: "No mode is running. Switch Mode above to Proxy or VPN to start routing traffic.")
+                EmptyState(text: "No mode is running. Switch Mode above to Proxy or VPN to start routing traffic.", symbol: "chart.line.uptrend.xyaxis")
             case .apiDisabled:
-                EmptyState(text: "The Clash API is disabled. Enable it in Settings → General to see live traffic here.")
+                EmptyState(text: "The Clash API is disabled. Enable it in Settings → General to see live traffic here.", symbol: "chart.line.uptrend.xyaxis")
             case .apiUnreachable:
                 let detail = (connectionsState.detail?.isEmpty == false) ? connectionsState.detail! : "unknown error"
-                EmptyState(text: "The Clash API is unreachable (\(detail)). Check the address in Settings → General, or restart the daemon.")
+                EmptyState(text: "The Clash API is unreachable (\(detail)). Check the address in Settings → General, or restart the daemon.", symbol: "wifi.exclamationmark")
             case .idle:
-                EmptyState(text: "The proxy is up and the Clash API is reachable — there is simply no traffic right now.")
+                EmptyState(text: "The proxy is up and the Clash API is reachable — there is simply no traffic right now.", symbol: "chart.line.uptrend.xyaxis")
             case .active:
-                // Rows exist but the traffic sample window hasn't populated
-                // yet (just switched modes, or between traffic polls).
-                EmptyState(text: "Traffic is flowing; the chart will populate shortly.")
+                EmptyState(text: "Traffic is flowing; the chart will populate shortly.", symbol: "chart.line.uptrend.xyaxis")
             }
         }
     }
 
-    /// Independent of `LiveStore`'s poll loop — same 5s-ish cadence idea as
-    /// its traffic polling, but this screen only needs the `state` field, not
-    /// the full row/aggregate payload ConnectionsScreen renders.
+    // MARK: - Quick links
+
+    private var quickLinks: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(alignment: .top, spacing: Spacing.md) {
+                systemProxyLink
+                #if !APPSTORE
+                appsLink
+                logsLink
+                #endif
+            }
+            VStack(spacing: Spacing.md) {
+                #if !APPSTORE
+                HStack(alignment: .top, spacing: Spacing.md) {
+                    systemProxyLink
+                    appsLink
+                }
+                HStack(alignment: .top, spacing: Spacing.md) {
+                    logsLink
+                    Color.clear.frame(maxWidth: .infinity, maxHeight: 1).accessibilityHidden(true)
+                }
+                #else
+                systemProxyLink
+                #endif
+            }
+            VStack(spacing: Spacing.md) {
+                systemProxyLink
+                #if !APPSTORE
+                appsLink
+                logsLink
+                #endif
+            }
+        }
+    }
+
+    private var systemProxyLink: some View {
+        QuickLinkCard(title: "System proxy", subtitle: "Review PAC rules", symbol: "network") {
+            navigation?.selection = .sysProxy
+        }
+        .disabled(navigation == nil)
+        .frame(minWidth: 190, maxWidth: .infinity)
+    }
+
+    #if !APPSTORE
+    private var appsLink: some View {
+        QuickLinkCard(title: "Apps", subtitle: "Per-app routing", symbol: "app.badge") {
+            navigation?.selection = .apps
+        }
+        .disabled(navigation == nil)
+        .frame(minWidth: 190, maxWidth: .infinity)
+    }
+
+    private var logsLink: some View {
+        QuickLinkCard(title: "Logs", subtitle: "Inspect activity", symbol: "doc.text.magnifyingglass") {
+            navigation?.selection = .logs
+        }
+        .disabled(navigation == nil)
+        .frame(minWidth: 190, maxWidth: .infinity)
+    }
+    #endif
+
+    // MARK: - Refresh
+
+    private func refreshNow() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task { @MainActor in
+            defer { isRefreshing = false }
+            store.refreshAfterMutation()
+            do {
+                connectionsState = try await backend.connectionsDetail()
+                connectionsStateError = nil
+            } catch {
+                connectionsStateError = error.localizedDescription
+            }
+        }
+    }
+
     private func connectionsStatePollLoop() async {
         while !Task.isCancelled {
             guard store.windowVisible else {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            // Once TRAFFIC has produced samples, the dashboard already has a
-            // positive live signal and does not need to fetch the full
-            // CONNECTIONS payload just to render its empty state.
             if !store.trafficSamples.isEmpty {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 continue
@@ -245,10 +545,51 @@ struct DashboardScreen: View {
     }
 }
 
-/// Dual-area chart (upload = accent, download = ok) over `LiveStore`'s
-/// rolling traffic-sample window.
+private struct QuickLinkCard: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: Spacing.md) {
+                Image(systemName: symbol)
+                    .font(.system(size: 19, weight: .medium))
+                    .foregroundStyle(Color.sAccent)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title)
+                        .font(.appBody.weight(.semibold))
+                        .foregroundStyle(Color.sText)
+                    Text(subtitle)
+                        .font(.appCaption)
+                        .foregroundStyle(Color.sTextDim)
+                }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.sTextDim)
+            }
+            .padding(.horizontal, 20)
+            .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+            .background(Color.sPanel, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.sBorder, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Dual-line chart: download (green) with a flat translucent area + upload
+/// (blue) line. Flat fills avoid heavy gradients while keeping both series
+/// legible in Light and Dark.
 private struct TrafficChart: View {
     let samples: [(up: Double, down: Double)]
+    var isStale: Bool = false
 
     private struct Point: Identifiable {
         let id: Int
@@ -260,44 +601,36 @@ private struct TrafficChart: View {
         samples.enumerated().map { Point(id: $0.offset, up: $0.element.up, down: $0.element.down) }
     }
 
+    private var latest: (up: Double, down: Double)? { samples.last }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Spacing.sm) {
             Chart(points) { point in
                 AreaMark(
-                    x: .value("t", point.id),
-                    yStart: .value("z", 0.0),
-                    yEnd: .value("rate", point.up),
-                    series: .value("Series", "Upload")
+                    x: .value("Sample", point.id),
+                    yStart: .value("Zero", 0.0),
+                    yEnd: .value("Download", point.down)
                 )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [Color.sAccent.opacity(0.30), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .foregroundStyle(Color.sOk.opacity(0.16))
                 .interpolationMethod(.catmullRom)
-                LineMark(x: .value("t", point.id), y: .value("rate", point.up), series: .value("Series", "Upload"))
-                    .foregroundStyle(Color.sAccent)
-                    .interpolationMethod(.catmullRom)
 
-                AreaMark(
-                    x: .value("t", point.id),
-                    yStart: .value("z", 0.0),
-                    yEnd: .value("rate", point.down),
+                LineMark(
+                    x: .value("Sample", point.id),
+                    y: .value("Rate", point.down),
                     series: .value("Series", "Download")
                 )
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: [Color.sOk.opacity(0.30), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+                .foregroundStyle(Color.sOk)
+                .lineStyle(StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
                 .interpolationMethod(.catmullRom)
-                LineMark(x: .value("t", point.id), y: .value("rate", point.down), series: .value("Series", "Download"))
-                    .foregroundStyle(Color.sOk)
-                    .interpolationMethod(.catmullRom)
+
+                LineMark(
+                    x: .value("Sample", point.id),
+                    y: .value("Rate", point.up),
+                    series: .value("Series", "Upload")
+                )
+                .foregroundStyle(Color.sUpload)
+                .lineStyle(StrokeStyle(lineWidth: 2.4, lineCap: .round, lineJoin: .round))
+                .interpolationMethod(.catmullRom)
             }
             .chartYScale(domain: .automatic(includesZero: true))
             .chartXAxis(.hidden)
@@ -311,19 +644,34 @@ private struct TrafficChart: View {
                     }
                 }
             }
-            .frame(height: 180)
+            .frame(height: 150)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Traffic history chart")
+            .accessibilityValue(chartAccessibilityValue)
 
             HStack(spacing: Spacing.md) {
-                legendEntry(color: .sAccent, label: "Upload")
                 legendEntry(color: .sOk, label: "Download")
+                legendEntry(color: .sUpload, label: "Upload")
+                Spacer()
+                Text("Earlier").font(.appCaption).foregroundStyle(Color.sTextFaint)
+                Text("Now").font(.appCaption).foregroundStyle(Color.sTextFaint)
             }
         }
     }
 
+    private var chartAccessibilityValue: String {
+        let down = ByteFormat.rate(latest?.down ?? 0)
+        let up = ByteFormat.rate(latest?.up ?? 0)
+        let prefix = isStale ? "Stale. " : ""
+        return "\(prefix)Download \(down), upload \(up), \(samples.count) samples"
+    }
+
     private func legendEntry(color: Color, label: String) -> some View {
-        HStack(spacing: Spacing.xs) {
-            Circle().fill(color).frame(width: 8, height: 8)
-            Text(label).font(.appSecondary).foregroundStyle(Color.sTextDim)
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
+            Text(label)
+                .font(.appSecondary)
+                .foregroundStyle(Color.sTextDim)
         }
     }
 }

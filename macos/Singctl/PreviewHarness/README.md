@@ -1,37 +1,50 @@
 # SingctlPreview
 
-`SingctlPreview` is a command-line screenshot renderer. It compiles the real
-SwiftUI `App` sources with `SCREENSHOT_HARNESS`, which omits the shipping app
-entry point. The only backend is the fixed in-memory `DemoBackend` in
-`main.swift`; it never constructs `DaemonBackend`, accesses control sockets,
-starts the daemon, changes proxy settings, or needs credentials.
+`SingctlPreview` is a deterministic command-line renderer for visual QA and
+local semantic checks. It compiles the real SwiftUI `App` sources with
+`SCREENSHOT_HARNESS`, which omits the shipping app entry point. All data comes
+from fixed in-memory fixtures (`DemoBackend`, a fixture `ControlClient`, and
+fixed `InstalledApps`), and the preview preference singleton uses its own
+suite. It never constructs `DaemonBackend`, opens a control socket, reads log
+files or OSLogStore, enumerates real applications, touches proxy settings,
+starts the daemon, or reads production defaults.
 
 From `macos/Singctl` on macOS:
 
 ```sh
 xcodegen generate
-xcodebuild -project Singctl.xcodeproj -scheme SingctlPreview -configuration Debug -derivedDataPath /tmp/singctl-dark-preview-build CODE_SIGNING_ALLOWED=NO build
-/tmp/singctl-dark-preview-build/Build/Products/Debug/SingctlPreview --screen dashboard --output ../../docs/images/singctl-swiftui-dashboard.png
+xcodebuild -project Singctl.xcodeproj -scheme SingctlPreview -configuration Debug -derivedDataPath "$PWD/build" CODE_SIGNING_ALLOWED=NO build -quiet
+./build/Build/Products/Debug/SingctlPreview --screen dashboard --output /tmp/singctl-dashboard.png
 ```
 
-Run the production-source energy harness from the same build product:
+`--screen` supports all eight screens: `dashboard`, `proxies`, `sysproxy`
+(`system-proxy`), `connections`, `apps`, `keys`, `logs`, `settings`. Pass
+`--appearance light` for Light captures or `--width narrow` for the compact
+layout. The default and README hero appearance is Dark; System is the default
+theme preference so `--appearance` stays in control.
+
+Local semantic checks (no screen capture):
 
 ```sh
-/tmp/singctl-dark-preview-build/Build/Products/Debug/SingctlPreview --energy-checks
+./build/Build/Products/Debug/SingctlPreview --mode-switch-checks
+./build/Build/Products/Debug/SingctlPreview --energy-checks
+./build/Build/Products/Debug/SingctlPreview --theme-checks
+./build/Build/Products/Debug/SingctlPreview --screen-checks
 ```
 
-The harness uses an in-memory `Backend` and the real `LiveStore` and
-`LogsModel`. It checks hidden-window
-backend gating, publication before a suspended latency request, zero-rate
-samples, retention and draining of more than 2,000 hidden console lines, and
-daemon restart handling. It does not access a daemon, control
-socket, network, or proxy settings.
-
-To exercise the first Dashboard mode switch on macOS, run
-`SingctlPreview --mode-switch-checks` from the build products directory.
-The fixture focuses the real mode selector in a hidden window and uses an
-in-memory backend to check the first switch, repeated input, rejection and
-rollback after failure.
+- `--mode-switch-checks` focuses the real Dashboard mode selector in a hidden
+  window and checks the first switch, repeated input, rejection, rollback,
+  transitioning presentation, acknowledgement publication, and the
+  unavailable/stale presentation after going offline from a last-active mode.
+- `--energy-checks` checks hidden-window polling gating, publication before a
+  suspended latency request, zero-rate samples, console retention/draining,
+  and daemon restart handling.
+- `--theme-checks` checks System/Light/Dark persistence in a disposable suite,
+  invalid-value fallback, and that the fixture never writes production
+  defaults.
+- `--screen-checks` lays out all eight screens with the capture fixtures and
+  verifies their fixture loads complete without opening a visible window or
+  capturing the screen.
 
 The control-client lifecycle fixture is a separate Foundation-only executable;
 it injects endpoint discovery and transport and never opens a socket:
@@ -44,13 +57,6 @@ it injects endpoint discovery and transport and never opens a socket:
 /tmp/control-client-fixture
 ```
 
-The default and README hero appearance is dark. Pass `--appearance light`
-explicitly for a Light capture. For visual QA, choose `--screen settings` or
-`--width narrow`; point `--output` at `/tmp/` to keep the checked-in hero
-unchanged. SwiftUI materials are composited by WindowServer on current macOS,
-so the renderer captures its own fixed-size, borderless harness window with
-`screencapture -l <its-window-id>` after it has loaded the fixture. It never
-captures the desktop or another app, and its complete background is rendered
-by `PreviewPresentation` in `main.swift`. If macOS denies the capture, grant
-Screen Recording permission to the terminal or Xcode process that runs this
-fixture, then rerun the same command.
+Window captures use `screencapture -l <fixture-window-id>` after the fixture
+has loaded. If macOS denies capture, grant Screen Recording permission to the
+terminal or Xcode process running the fixture.

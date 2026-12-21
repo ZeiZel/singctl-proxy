@@ -1,28 +1,15 @@
 // StatTile.swift
 //
-// A small "label / big value / optional sub-line" tile, used in dashboard-
-// style stat grids. Not itself a `Card` — wrap in one if you want the frosted
-// background (Dashboard puts each tile in its own `Card`). Built on native
-// typography (`.secondary`/`.tertiary` label colors, system rounded digits)
-// rather than hand-picked hex colors.
+// A compact label / value / optional sub-line stat used by summary cards.
 
 import SwiftUI
 
-/// ```swift
-/// StatTile(label: "Upload rate", value: "1.2 MB/s", tone: .accent)
-/// StatTile(label: "Total down", value: "340 MB", sub: "since daemon start")
-/// ```
 struct StatTile: View {
     let label: String
     let value: String
     var sub: String?
     var tone: Tone = .default
 
-    /// - Parameters:
-    ///   - label: Small uppercase caption above the value.
-    ///   - value: The headline figure (already formatted, e.g. via `ByteFormat`).
-    ///   - sub: Optional secondary line below the value.
-    ///   - tone: Color applied to `value` (label/sub are always dim).
     init(label: String, value: String, sub: String? = nil, tone: Tone = .default) {
         self.label = label
         self.value = value
@@ -31,18 +18,20 @@ struct StatTile: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.xs) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
                 .font(.appCaption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Color.sTextDim)
             Text(value)
                 .font(.appValue)
-                .foregroundStyle(tone.color)
+                .foregroundStyle(tone == .default ? Color.sText : tone.color)
                 .monospacedDigit()
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             if let sub {
                 Text(sub)
                     .font(.appCaption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(Color.sTextFaint)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)

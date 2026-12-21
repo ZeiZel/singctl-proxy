@@ -70,10 +70,32 @@ struct LogsScreen: View {
         }
     }
 
+    @State private var isRefreshing = false
+
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            header
-            Card {
+        VStack(alignment: .leading, spacing: Spacing.cardGap) {
+            SectionHeader(title: "Logs", subtitle: "Review recent activity") {
+                AppButton("Refresh", kind: .ghost, icon: "arrow.clockwise", isLoading: isRefreshing) {
+                    refreshNow()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+            }
+
+            controlsRow
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            Card(title: "Recent events") {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: Spacing.sm) {
+                        followTailToggle
+                        headerActions
+                    }
+                    VStack(alignment: .leading, spacing: Spacing.sm) {
+                        followTailToggle
+                        headerActions
+                    }
+                }
+            } content: {
                 if filteredLines.isEmpty {
                     EmptyState(
                         text: model.lines.isEmpty
@@ -88,63 +110,99 @@ struct LogsScreen: View {
             }
             .frame(maxHeight: .infinity)
         }
-        .padding(Spacing.lg)
+        .padding(.horizontal, Spacing.screen)
+        .padding(.vertical, Spacing.screen)
+        .background(Color.sCanvas)
         .task { model.start(store: store) }
         .onDisappear { model.stop() }
     }
 
-    // MARK: - Header
+    // MARK: - Header controls
 
-    private var header: some View {
-        VStack(alignment: .leading, spacing: Spacing.sm) {
-            SectionHeader(
-                title: "Logs",
-                subtitle: "The daemon + sing-box's own output, plus stdout/stderr from apps you launch through the proxy (source: console)."
-            ) {
-                HStack(spacing: Spacing.sm) {
-                    Toggle("Follow tail", isOn: $followTail)
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                    AppButton(
-                        "Load older", kind: .ghost, icon: "arrow.up.doc",
-                        isLoading: model.isLoadingOlder, disabled: !model.canLoadOlder
-                    ) {
-                        model.loadOlder()
-                    }
-                    AppButton("Copy", kind: .ghost, icon: "doc.on.doc") {
-                        copyVisibleLines()
-                    }
-                    AppButton("Reveal in Finder", kind: .ghost, icon: "folder") {
-                        model.revealInFinder()
-                    }
-                }
-            }
-
+    private var controlsRow: some View {
+        ViewThatFits(in: .horizontal) {
             HStack(spacing: Spacing.sm) {
-                Picker("Source", selection: $selectedSource) {
-                    ForEach(sourceOptions, id: \.self) { source in
-                        Text(source).tag(source)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: 160)
-
-                Picker("Level", selection: $selectedLevel) {
-                    ForEach(levelOptions, id: \.self) { level in
-                        Text(level).tag(level)
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: 140)
-
-                TextField("Search logs", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 280)
-
+                sourcePicker
+                levelPicker
+                searchField
                 if !searchText.isEmpty {
                     AppButton("Clear", kind: .ghost) { searchText = "" }
                 }
             }
+            VStack(alignment: .leading, spacing: Spacing.sm) {
+                HStack(spacing: Spacing.sm) {
+                    sourcePicker
+                    levelPicker
+                }
+                HStack(spacing: Spacing.sm) {
+                    searchField
+                    if !searchText.isEmpty {
+                        AppButton("Clear", kind: .ghost) { searchText = "" }
+                    }
+                }
+            }
+        }
+    }
+
+    private var sourcePicker: some View {
+        Picker("Source", selection: $selectedSource) {
+            ForEach(sourceOptions, id: \.self) { source in
+                Text(source).tag(source)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .frame(width: 150)
+    }
+
+    private var levelPicker: some View {
+        Picker("Level", selection: $selectedLevel) {
+            ForEach(levelOptions, id: \.self) { level in
+                Text(level).tag(level)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .frame(width: 130)
+    }
+
+    private var searchField: some View {
+        SearchField("Search logs", text: $searchText)
+            .frame(maxWidth: 300)
+    }
+
+    private var followTailToggle: some View {
+        Toggle("Follow tail", isOn: $followTail)
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .tint(Color.sPrimary)
+            .font(.appSecondary)
+            .foregroundStyle(Color.sText)
+    }
+
+    private var headerActions: some View {
+        HStack(spacing: Spacing.xs) {
+            AppButton(
+                "Load older", kind: .ghost, icon: "arrow.up.doc",
+                isLoading: model.isLoadingOlder, disabled: !model.canLoadOlder
+            ) {
+                model.loadOlder()
+            }
+            AppButton("Copy", kind: .ghost, icon: "doc.on.doc") {
+                copyVisibleLines()
+            }
+            AppButton("Reveal in Finder", kind: .ghost, icon: "folder") {
+                model.revealInFinder()
+            }
+        }
+    }
+
+    private func refreshNow() {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        Task {
+            defer { isRefreshing = false }
+            await model.refreshNow()
         }
     }
 
@@ -157,12 +215,6 @@ struct LogsScreen: View {
 
     // MARK: - Terminal
 
-    /// A native `List` rather than a `ScrollView` + `LazyVStack`: `List` is
-    /// backed by a recycling `NSTableView` on macOS, so it stays responsive
-    /// with several thousand rows instead of diffing/laying out the whole
-    /// buffer. `.scrollContentBackground(.hidden)` + clear row backgrounds
-    /// keep it visually part of the single enclosing `Card` — no second
-    /// surface underneath it.
     private var terminal: some View {
         ScrollViewReader { proxy in
             List {
@@ -171,7 +223,7 @@ struct LogsScreen: View {
                         .id(line.id)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                        .listRowInsets(EdgeInsets(top: 1, leading: Spacing.sm, bottom: 1, trailing: Spacing.sm))
+                        .listRowInsets(EdgeInsets(top: 2, leading: Spacing.sm, bottom: 2, trailing: Spacing.sm))
                 }
             }
             .listStyle(.plain)
@@ -179,8 +231,6 @@ struct LogsScreen: View {
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y >= geometry.contentSize.height - geometry.containerSize.height - 40
             } action: { _, isNearBottom in
-                // Only ever adopt a user's scroll position; never fights a
-                // programmatic scrollTo triggered by followTail == true.
                 followTail = isNearBottom
             }
             .onAppear { scrollToBottom(proxy) }
@@ -199,16 +249,41 @@ struct LogsScreen: View {
     }
 
     private func logLineView(_ line: LogLine) -> some View {
-        HStack(alignment: .top, spacing: Spacing.xs) {
-            Text("[\(line.source.label)]")
-                .foregroundStyle(line.source.tint)
-            Text(line.text)
-                .foregroundStyle(Color.sText)
-                .textSelection(.enabled)
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            Text(Self.timeFormatter.string(from: line.date))
+                .font(.system(size: 13, design: .monospaced))
+                .foregroundStyle(Color.sTextDim)
+                .frame(width: 92, alignment: .leading)
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(line.level.tint)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(line.level.label)
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(line.level.tint)
+                    .frame(width: 62, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(line.text)
+                    .foregroundStyle(Color.sText)
+                    .textSelection(.enabled)
+                Text("[\(line.source.label)]")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(line.source.tint)
+            }
+            Spacer(minLength: 0)
         }
-        .font(.system(size: 16, design: .monospaced))
+        .font(.system(size: 13, design: .monospaced))
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 3)
     }
+
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter
+    }()
 }
 
 // MARK: - Model
@@ -276,6 +351,16 @@ enum LogLevel: String, CaseIterable {
         if head.contains("INFO") { return .info }
         return .other
     }
+
+    var tint: Color {
+        switch self {
+        case .error: return .sDanger
+        case .warn: return .sWarn
+        case .info: return .sOk
+        case .debug, .trace: return .sAccent
+        case .other: return .sTextDim
+        }
+    }
 }
 
 /// Owns the SwiftUI-facing rolling log buffer. All blocking file/OSLogStore
@@ -322,6 +407,25 @@ final class LogsModel: ObservableObject {
     func start(store: LiveStore) {
         self.store = store
         guard timerTask == nil else { return }
+        #if SCREENSHOT_HARNESS
+        // Preview fixtures never read log files or OSLogStore.
+        if lines.isEmpty {
+            let fixtures: [(LogLine.Source, LogLevel, String, Date)] = [
+                (.daemon, .info, "Proxy listeners are ready", Date(timeIntervalSince1970: 1_700_000_050)),
+                (.singbox, .info, "System proxy rules loaded", Date(timeIntervalSince1970: 1_700_000_040)),
+                (.app, .info, "Network interface changed", Date(timeIntervalSince1970: 1_700_000_030)),
+                (.daemon, .info, "Refreshing upstream connections", Date(timeIntervalSince1970: 1_700_000_020)),
+                (.app, .info, "Latency check completed", Date(timeIntervalSince1970: 1_700_000_010)),
+                (.singbox, .info, "Connected to selected node", Date(timeIntervalSince1970: 1_700_000_000)),
+                (.app, .info, "Traffic monitoring started", Date(timeIntervalSince1970: 1_699_999_990)),
+                (.daemon, .warn, "Network extension needs approval", Date(timeIntervalSince1970: 1_699_999_980)),
+            ]
+            lines = fixtures.enumerated().map { index, item in
+                LogLine(id: index, source: item.0, level: item.1, text: item.2, date: item.3)
+            }
+        }
+        return
+        #else
         timerTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
@@ -330,11 +434,20 @@ final class LogsModel: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(self.pollInterval * 1_000_000_000))
             }
         }
+        #endif
     }
 
     func stop() {
         timerTask?.cancel()
         timerTask = nil
+    }
+
+    func refreshNow() async {
+        #if SCREENSHOT_HARNESS
+        return
+        #else
+        await tick()
+        #endif
     }
 
     /// Pages one more chunk of history backward for every file-backed source
@@ -343,6 +456,10 @@ final class LogsModel: ObservableObject {
     /// file tail can still resolve.
     func loadOlder() {
         guard !isLoadingOlder else { return }
+        #if SCREENSHOT_HARNESS
+        canLoadOlder = false
+        return
+        #else
         isLoadingOlder = true
         Task { [weak self] in
             guard let self else { return }
@@ -352,6 +469,7 @@ final class LogsModel: ObservableObject {
             guard !older.isEmpty else { return }
             self.prepend(older)
         }
+        #endif
     }
 
     /// Opens Finder at whichever log directory is available, preferring the
@@ -359,11 +477,15 @@ final class LogsModel: ObservableObject {
     /// /var/log needs no special handling but the config dir is the one a
     /// user is more likely to want to browse (key files, instance.json, etc).
     func revealInFinder() {
+        #if SCREENSHOT_HARNESS
+        return
+        #else
         Task { [reader] in
             let path = await reader.preferredLogPath()
             guard !Task.isCancelled else { return }
             NSWorkspace.shared.selectFile(path, inFileViewerRootedAtPath: "")
         }
+        #endif
     }
 
     private func tick() async {

@@ -79,3 +79,33 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
         }
     }
 }
+
+/// One captioned sidebar group (Routing / Activity / System).
+struct SidebarGroup: Identifiable {
+    let title: String
+    let sections: [Section]
+    var id: String { title }
+}
+
+extension Section {
+    /// Sidebar order, grouped as in the 1.17.0 design. App Store builds
+    /// naturally omit the sections whose cases are compiled out.
+    static var sidebarGroups: [SidebarGroup] {
+        var activity: [Section] = []
+        #if !APPSTORE
+        activity.append(.connections)
+        activity.append(.apps)
+        #endif
+        activity.append(.keys)
+        var system: [Section] = []
+        #if !APPSTORE
+        system.append(.logs)
+        #endif
+        system.append(.settings)
+        return [
+            SidebarGroup(title: "ROUTING", sections: [.dashboard, .proxies, .sysProxy]),
+            SidebarGroup(title: "ACTIVITY", sections: activity),
+            SidebarGroup(title: "SYSTEM", sections: system),
+        ]
+    }
+}

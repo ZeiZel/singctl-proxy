@@ -1,18 +1,10 @@
 // AppsScreen.swift
 //
-// The per-app proxy picker: launch an arbitrary command routed through the
-// proxy, launch an installed .app bundle into the persistent proxied-apps
-// store, and manage routing/enablement of both currently-running and
-// previously-proxied applications. Follows DashboardScreen's environment
-// wiring — `LiveStore` for shared live state, `ControlClient` (actor) for
-// verb calls.
-//
-// Native migration: every list is a SwiftUI `Table` (resizable/sortable
-// columns, fills available space) rather than the custom `DataTable`. The
-// installed-apps filter is a `.searchable` field; empty states use
-// `ContentUnavailableView` (via `EmptyState`); the two management tables lay
-// out side-by-side when wide and stacked when narrow (`ViewThatFits`), with no
-// fixed heights.
+// Per-app routing: system-extension activation state (clearly separated from
+// daemon-reported availability and actual traffic capture), launch command,
+// installed-app launcher, running applications, currently proxied apps, and
+// the shared 4s refresh. Harness injection swaps `ControlClient` and
+// `InstalledApps` for in-memory fixtures.
 
 import SwiftUI
 
@@ -47,61 +39,82 @@ struct AppsScreen: View {
     @State private var mutatingBundleIDs: Set<String> = []
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Spacing.md) {
-            SectionHeader(title: "Apps", subtitle: "Route individual applications or commands through the proxy")
+        ScrollView {
+            VStack(alignment: .leading, spacing: Spacing.cardGap) {
+                SectionHeader(title: "Apps", subtitle: "Route individual apps through the proxy")
 
-            extensionCard
-            launchCommandCard
-            installedAppsCard
+                extensionCard
+                launchCommandCard
+                installedAppsCard
 
-            if let listsError {
-                Text(listsError).font(.appSecondary).foregroundStyle(Color.sDanger)
+                if let listsError {
+                    statusError(listsError)
+                }
+
+                managementTables
             }
-
-            managementTables
+            .padding(.horizontal, Spacing.screen)
+            .padding(.vertical, Spacing.screen)
         }
-        .padding(Spacing.lg)
+        .background(Color.sCanvas)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .searchable(text: $installedSearch, prompt: "Filter installed apps")
         .task { await loadInstalledAppsWhenVisible() }
         .task { await refreshLoop() }
     }
 
+    private func statusError(_ message: String) -> some View {
+        HStack(spacing: Spacing.sm) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.sDanger)
+            Text(message).font(.appSecondary).foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.sDanger.opacity(0.08), in: RoundedRectangle(cornerRadius: Radius.md, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.md, style: .continuous)
+                .strokeBorder(Color.sDanger.opacity(0.22), lineWidth: 1)
+        )
+    }
+
     // MARK: - System extension status / activation
 
-    /// Per-app routing needs the ProxyExtension system extension activated;
-    /// this card shows where that stands and lets the user (re)request
-    /// activation. On MDM-managed Macs the exact failure text here is the
-    /// evidence of whether the Team ID is allowlisted.
     private var extensionCard: some View {
         Card(title: "System extension") {
             statusBadge
         } content: {
             VStack(alignment: .leading, spacing: Spacing.md) {
-                // No .fixedSize(vertical: true) here: the window's min-size
-                // probe proposes ~zero width, and fixedSize would report the
-                // one-word-per-line wrapped height (~3000pt) as a hard
-                // minimum — locking the window tall and un-shrinkable.
-                Text("Per-app routing runs through the ProxyExtension network system extension. Install it once, then approve it in System Settings → General → Login Items & Extensions.")
+                Text("Per-app routing uses the ProxyExtension system extension. Activation alone does not confirm traffic capture or that VPN is online.")
                     .font(.appSecondary)
                     .foregroundStyle(Color.sTextDim)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .top, spacing: Spacing.md) {
+                        osActivationPanel
+                        daemonNetextPanel
+                    }
+                    VStack(alignment: .leading, spacing: Spacing.md) {
+                        osActivationPanel
+                        daemonNetextPanel
+                    }
+                }
 
                 HStack(spacing: Spacing.sm) {
-                    AppButton(
-                        activator.status == .requesting ? "Requesting…" : "Install extension",
-                        kind: .primary,
-                        icon: "puzzlepiece.extension"
-                    ) {
-                        activator.activate()
-                    }
-                    .disabled(activator.status == .requesting)
-
                     if activator.status == .needsUserApproval {
-                        AppButton("Open System Settings", kind: .ghost, icon: "gearshape") {
-                            NSWorkspace.shared.open(
-                                URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!
-                            )
+                        AppButton("Open System Settings", kind: .primary, icon: "gearshape") {
+                            openExtensionSettings()
                         }
+                    } else {
+                        AppButton(
+                            activator.status == .requesting ? "Requesting…" : "Install extension",
+                            kind: .primary,
+                            icon: "puzzlepiece.extension"
+                        ) {
+                            activator.activate()
+                        }
+                        .disabled(activator.status == .requesting)
                     }
                 }
 
@@ -110,9 +123,104 @@ struct AppsScreen: View {
                         .font(.appSecondary)
                         .foregroundStyle(Color.sDanger)
                         .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
+    }
+
+    private func openExtensionSettings() {
+        NSWorkspace.shared.open(
+            URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension")!
+        )
+    }
+
+    private var osActivationPanel: some View {
+        statusPanel(
+            caption: "macOS activation",
+            value: activator.status.label,
+            tone: activatorTone,
+            detail: activatorDetail
+        )
+    }
+
+    private var daemonNetextPanel: some View {
+        let info = daemonNetextInfo
+        return statusPanel(caption: "Daemon network extension", value: info.label, tone: info.tone, detail: info.detail)
+    }
+
+    private func statusPanel(caption: String, value: String, tone: Tone, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(caption)
+                .font(.appCaption)
+                .foregroundStyle(Color.sTextDim)
+            HStack(spacing: 7) {
+                Circle().fill(tone.color).frame(width: 8, height: 8).accessibilityHidden(true)
+                Text(value)
+                    .font(.appBody.weight(.semibold))
+                    .foregroundStyle(tone == .default ? Color.sText : tone.color)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(detail)
+                .font(.appCaption)
+                .foregroundStyle(Color.sTextDim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 90, alignment: .topLeading)
+        .background(Color.sSoft, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.sBorder, lineWidth: 1)
+        )
+    }
+
+    private var activatorTone: Tone {
+        switch activator.status {
+        case .activated: return .ok
+        case .activatedPendingReboot, .needsUserApproval, .requesting: return .warn
+        case .failed: return .danger
+        case .idle: return .dim
+        }
+    }
+
+    private var activatorDetail: String {
+        switch activator.status {
+        case .idle:
+            return "Not requested in this session; installation state is unknown."
+        case .requesting:
+            return "Waiting for macOS to respond."
+        case .needsUserApproval:
+            return "Approve ProxyExtension in System Settings → General → Login Items & Extensions."
+        case .activated:
+            return "Activated in macOS; routing requires Proxy or VPN mode."
+        case .activatedPendingReboot:
+            return "Restart required to finish activation."
+        case .failed(let message):
+            return message
+        }
+    }
+
+    private var daemonNetextInfo: (label: String, tone: Tone, detail: String) {
+        let status = store.status
+        if !store.daemonRunning {
+            return ("Daemon offline", .dim, "Status unavailable while offline.")
+        }
+        if !status.netextSupported {
+            return ("Not supported by daemon", .dim, "This daemon does not support network-extension routing.")
+        }
+        if status.netextAvailable {
+            return (
+                "Supported · available",
+                .ok,
+                "Available for routing while Proxy or VPN mode is active. Availability does not mean VPN is online."
+            )
+        }
+        return (
+            "Supported · not available",
+            .warn,
+            "Supported by the daemon but not currently available for routing."
+        )
     }
 
     private var statusBadge: Badge {
@@ -122,7 +230,7 @@ struct AppsScreen: View {
         case .activatedPendingReboot, .needsUserApproval, .requesting:
             return Badge(text: activator.status.label, tone: .warn, dot: true)
         case .failed:
-            return Badge(text: "Failed", tone: .danger, dot: true)
+            return Badge(text: "Activation failed", tone: .danger, dot: true)
         case .idle:
             return Badge(text: activator.status.label, tone: .dim)
         }
@@ -138,8 +246,12 @@ struct AppsScreen: View {
                     .foregroundStyle(Color.sTextDim)
                 HStack(spacing: Spacing.sm) {
                     TextField("Command and arguments…", text: $launchCommand)
-                        .textFieldStyle(.roundedBorder)
-                        .controlSize(.large)
+                        .textFieldStyle(.plain)
+                        .font(.appSecondary)
+                        .foregroundStyle(Color.sText)
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .softFieldSurface()
                         .disabled(isLaunchingCommand)
                         .onSubmit { submitLaunchCommand() }
                     AppButton(
@@ -179,7 +291,6 @@ struct AppsScreen: View {
 
     // MARK: - Launch an app in proxy (installed apps)
 
-    /// Search-filtered (via `.searchable`) then sorted by the active column.
     private var filteredInstalledApps: [InstalledApp] {
         let base = installedSearch.isEmpty
             ? installedApps
@@ -191,16 +302,18 @@ struct AppsScreen: View {
     }
 
     private var installedAppsCard: some View {
-        Card(title: "Launch an app in proxy") {
-            AppButton("Refresh", kind: .ghost, icon: "arrow.clockwise", isLoading: isLoadingInstalled) {
+        Card(title: "Installed apps") {
+            AppButton("Refresh list", kind: .ghost, icon: "arrow.clockwise", isLoading: isLoadingInstalled) {
                 Task { await loadInstalledApps() }
             }
             .keyboardShortcut("r", modifiers: .command)
         } content: {
-            VStack(alignment: .leading, spacing: Spacing.sm) {
+            VStack(alignment: .leading, spacing: Spacing.md) {
                 if let installedError {
                     Text(installedError).font(.appSecondary).foregroundStyle(Color.sDanger)
                 }
+                SearchField("Filter installed apps", text: $installedSearch)
+                    .frame(maxWidth: 492)
                 if filteredInstalledApps.isEmpty {
                     EmptyState(
                         text: installedSearch.isEmpty ? "No installed applications found." : "No apps match your search.",
@@ -209,15 +322,22 @@ struct AppsScreen: View {
                 } else {
                     List {
                         ForEach(filteredInstalledApps) { app in
-                            HStack(spacing: Spacing.md) {
-                                Text(app.name)
-                                    .font(.appBody)
-                                    .foregroundStyle(Color.sText)
-                                    .frame(minWidth: 160, alignment: .leading)
-                                Text(app.bundleID)
-                                    .font(.system(size: 16, design: .monospaced))
-                                    .foregroundStyle(Color.sTextDim)
-                                    .lineLimit(1)
+                            HStack(spacing: 14) {
+                                Text(String(app.name.prefix(1)).uppercased())
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(Color.sAccent)
+                                    .frame(width: 40, height: 40)
+                                    .background(Color.sSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(app.name)
+                                        .font(.appBody.weight(.medium))
+                                        .foregroundStyle(Color.sText)
+                                    Text(app.bundleID)
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .foregroundStyle(Color.sTextDim)
+                                        .lineLimit(1)
+                                }
                                 Spacer()
                                 AppButton(
                                     "Launch in proxy", icon: "bolt.fill",
@@ -227,13 +347,15 @@ struct AppsScreen: View {
                                     launchInstalled(app)
                                 }
                             }
-                            .padding(.vertical, Spacing.xs)
+                            .padding(.vertical, 8)
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                         }
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
+                    .frame(height: min(CGFloat(max(filteredInstalledApps.count, 1)) * 58, 330))
                 }
             }
         }
@@ -273,11 +395,11 @@ struct AppsScreen: View {
 
     private var managementTables: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: Spacing.md) {
+            HStack(alignment: .top, spacing: Spacing.cardGap) {
                 applicationsCard.frame(minWidth: 360)
                 proxiedCard.frame(minWidth: 360)
             }
-            VStack(spacing: Spacing.md) {
+            VStack(spacing: Spacing.cardGap) {
                 applicationsCard
                 proxiedCard
             }
@@ -297,26 +419,25 @@ struct AppsScreen: View {
             } else {
                 Table(sortedRunningApps, sortOrder: $appsSort) {
                     TableColumn("App", value: \.name) { app in
-                        HStack(spacing: Spacing.sm) {
-                            Text(app.name).font(.appBody).foregroundStyle(Color.sText)
-                            Badge(text: app.running ? "Running" : "Not running", tone: app.running ? .ok : .dim)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(app.name).font(.appBody.weight(.medium)).foregroundStyle(Color.sText)
+                            Text(app.bundleID)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Color.sTextDim)
+                                .lineLimit(1)
+                            Text(app.running ? "Running" : "Not running")
+                                .font(.appCaption)
+                                .foregroundStyle(app.running ? Color.sOk : Color.sTextDim)
                         }
                     }
-                    .width(min: 160, ideal: 200)
-
-                    TableColumn("Bundle ID", value: \.bundleID) { app in
-                        Text(app.bundleID)
-                            .font(.system(size: 16, design: .monospaced))
-                            .foregroundStyle(Color.sTextDim)
-                    }
-                    .width(min: 140, ideal: 220)
+                    .width(min: 150, ideal: 190)
 
                     TableColumn("PIDs") { app in
                         Text(app.pids.map(String.init).joined(separator: ", "))
-                            .font(.appBody)
+                            .font(.appSecondary.monospacedDigit())
                             .foregroundStyle(Color.sTextDim)
                     }
-                    .width(min: 60, ideal: 90)
+                    .width(min: 60, ideal: 80)
 
                     TableColumn("") { app in
                         let isMutating = mutatingBundleIDs.contains(app.bundleID)
@@ -336,11 +457,12 @@ struct AppsScreen: View {
                             }
                         }
                     }
-                    .width(min: 110, ideal: 130, max: 150)
+                    .width(min: 108, ideal: 120, max: 140)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .scrollContentBackground(.hidden)
                 .background(.clear)
+                .frame(height: 250)
             }
         }
         .frame(maxWidth: .infinity)
@@ -389,27 +511,24 @@ struct AppsScreen: View {
             } else {
                 Table(sortedProxiedApps, sortOrder: $proxiedSort) {
                     TableColumn("App", value: \.name) { app in
-                        HStack(spacing: Spacing.sm) {
-                            Text(app.name).font(.appBody).foregroundStyle(Color.sText)
-                            Badge(text: app.running ? "Running" : "Not running", tone: app.running ? .ok : .dim)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(app.name).font(.appBody.weight(.medium)).foregroundStyle(Color.sText)
+                            Text(app.bundleID)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Color.sTextDim)
+                                .lineLimit(1)
                         }
                     }
-                    .width(min: 160, ideal: 200)
-
-                    TableColumn("Bundle ID", value: \.bundleID) { app in
-                        Text(app.bundleID)
-                            .font(.system(size: 16, design: .monospaced))
-                            .foregroundStyle(Color.sTextDim)
-                    }
-                    .width(min: 140, ideal: 220)
+                    .width(min: 150, ideal: 190)
 
                     TableColumn("Enabled") { app in
                         Toggle("", isOn: enabledBinding(for: app))
                             .labelsHidden()
                             .toggleStyle(.switch)
+                            .tint(Color.sPrimary)
                             .disabled(mutatingBundleIDs.contains(app.bundleID))
                     }
-                    .width(min: 70, ideal: 80, max: 90)
+                    .width(min: 56, ideal: 64, max: 76)
 
                     TableColumn("") { app in
                         let isMutating = mutatingBundleIDs.contains(app.bundleID)
@@ -420,11 +539,12 @@ struct AppsScreen: View {
                             removeProxied(app.bundleID)
                         }
                     }
-                    .width(min: 110, ideal: 120, max: 140)
+                    .width(min: 104, ideal: 112, max: 130)
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .scrollContentBackground(.hidden)
                 .background(.clear)
+                .frame(height: 250)
             }
         }
         .frame(maxWidth: .infinity)
@@ -442,7 +562,7 @@ struct AppsScreen: View {
         listsError = nil
         mutatingBundleIDs.insert(bundleID)
         if let idx = proxiedApps.firstIndex(where: { $0.bundleID == bundleID }) {
-            proxiedApps[idx].enabled = enabled // optimistic, corrected by the next refresh
+            proxiedApps[idx].enabled = enabled
         }
         Task {
             defer { mutatingBundleIDs.remove(bundleID) }

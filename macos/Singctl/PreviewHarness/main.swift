@@ -2,7 +2,8 @@
 // It is a command-line target, not a launch mode of Singctl.app. The target
 // compiles the real App sources with SCREENSHOT_HARNESS, which excludes the
 // shipping @main entry point. Nothing here instantiates DaemonBackend, opens a
-// control socket, touches proxy settings, or starts the installed service.
+// control socket, reads logs/files/app bundles, touches proxy settings, starts
+// the installed service, or enumerates real applications.
 
 import AppKit
 import QuartzCore
@@ -19,8 +20,35 @@ struct SingctlPreviewMain {
             runEnergyChecks()
             return
         }
+        if CommandLine.arguments.contains("--theme-checks") {
+            runThemeChecks()
+            return
+        }
+        if CommandLine.arguments.contains("--screen-checks") {
+            runScreenChecks()
+            return
+        }
         let options = CaptureOptions(arguments: Array(CommandLine.arguments.dropFirst()))
-        let backend = DemoBackend()
+        let controlState = PreviewControlState()
+        let control = ControlClient(
+            endpointProvider: { Self.fixtureEndpoint },
+            transportOverride: { _, verb, _ in
+                controlState.mark(verb)
+                return Self.fixtureReply(for: verb)
+            }
+        )
+        InstalledApps.harnessApps = [
+            InstalledApp(name: "Safari", bundleID: "com.apple.Safari", path: "/Applications/Safari.app"),
+            InstalledApp(name: "Mail", bundleID: "com.apple.mail", path: "/Applications/Mail.app"),
+            InstalledApp(name: "Terminal", bundleID: "com.apple.Terminal", path: "/Applications/Terminal.app"),
+            InstalledApp(name: "Notes", bundleID: "com.apple.Notes", path: "/Applications/Notes.app"),
+        ]
+        MainActor.assumeIsolated {
+            SystemExtensionActivator.shared.setStatusForHarness(.needsUserApproval)
+        }
+        let backend = DemoBackend(appsReady: {
+            controlState.hasAll(["APP-LIST", "APP-LIST-ROUTED", "APP-LIST-PROXIED"])
+        })
         let store = LiveStore.previewSnapshot(
             backend: backend,
             status: DemoBackend.status,
@@ -38,6 +66,7 @@ struct SingctlPreviewMain {
             RootView(initialSection: options.section)
                 .environmentObject(store)
                 .environment(\.backend, backend)
+                .environment(\.controlClient, control)
                 .appTheme()
                 .environment(\.controlActiveState, .key)
         }
@@ -58,16 +87,13 @@ struct SingctlPreviewMain {
         hosting.layer?.contentsScale = 2
         hosting.layoutSubtreeIfNeeded()
 
-        // Wait for the selected screen's normal, read-only loading task to
-        // consume its fixed fixture values. This is condition-based rather
-        // than a fixed delay, with a one-second diagnostic ceiling.
-        let deadline = Date(timeIntervalSinceNow: 1)
+        // Wait for the selected screen's normal, read-only loading tasks to
+        // consume their fixed fixture values, then let SwiftUI publish them.
+        let deadline = Date(timeIntervalSinceNow: 2)
         while !backend.isReady(for: options.section), Date() < deadline {
             RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
         }
-        // Flush the appearance/material transaction after the view's state is
-        // settled; otherwise a dark capture can contain an in-flight light
-        // material frame at the top edge.
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
         window.displayIfNeeded()
         CATransaction.flush()
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
@@ -88,8 +114,31 @@ struct SingctlPreviewMain {
         }
     }
 
+    private static var fixtureEndpoint: InstanceDiscovery.Endpoint {
+        InstanceDiscovery.Endpoint(
+            controlSocket: "/tmp/singctl-preview-fixture.sock",
+            clashAPIAddr: "", clashSecret: "", pid: 0,
+            mode: "off", startedAt: "preview"
+        )
+    }
+
+    private static func fixtureReply(for verb: String) -> String {
+        switch verb {
+        case "APP-LIST":
+            return #"[{"name":"Safari","bundleID":"com.apple.Safari","running":true,"pids":[501]},{"name":"Mail","bundleID":"com.apple.mail","running":true,"pids":[612]}]"#
+        case "APP-LIST-ROUTED":
+            return #"["com.apple.Safari"]"#
+        case "APP-LIST-PROXIED":
+            return #"[{"bundleID":"com.apple.Safari","name":"Safari","enabled":true,"running":true},{"bundleID":"com.apple.mail","name":"Mail","enabled":true,"running":true}]"#
+        case "PROC-LAUNCH", "APP-LAUNCH":
+            return "4321"
+        default:
+            return "OK"
+        }
+    }
+
     /// Exercise the first Dashboard action in a real hosting view on the
-    /// main run loop. All mode and console requests stay in this process.
+    /// main run loop. All mode requests stay in this process.
     @MainActor
     private static func runModeSwitchChecks() {
         // A re-entrant layout can trap the main thread inside AppKit, even
@@ -143,17 +192,24 @@ struct SingctlPreviewMain {
         waitUntil { pendingMode != nil && store.status.mode == "proxy" && !picker.isEnabled(forSegment: 0) }
         precondition(picker.isEnabled, "Disabling the focused picker enters AppKit focus traversal")
         precondition(picker.isEnabled(forSegment: 1) && !picker.isEnabled(forSegment: 2))
+        // While awaiting confirmation the derived presentation must say
+        // switching, not assert the optimistic target as active.
+        precondition(store.hasPendingModeChange)
+        precondition(store.modePresentation == .switching(target: "proxy"))
+        precondition(store.modePresentation.title == "Switching to Proxy…")
+        precondition(!store.modePresentation.isAssertingActiveRouting)
+        precondition(store.telemetryIsStale)
         choose(0) // Simulate a second action while the mode request is suspended.
         pendingMode!.resume()
         pendingMode = nil
         waitUntil { backend.currentStatus.mode == "proxy" && picker.selectedSegment == 1 && picker.isEnabled(forSegment: 0) }
         precondition(modeRequests == ["proxy"])
+        precondition(!store.hasPendingModeChange)
+        precondition(store.modePresentation == .active(mode: "proxy"))
+        precondition(!store.telemetryIsStale)
 
         choose(0)
         waitUntil { pendingMode != nil && store.status.mode == "off" }
-        // A refresh queued by the completed Proxy request can now return the
-        // still-old backend mode while Off is pending. It must not overwrite
-        // the newer optimistic selection.
         let statusCallsBeforeStaleRefresh = backend.statusCalls
         backend.currentStatus.ciscoActive = true
         store.refreshAfterMutation()
@@ -171,14 +227,68 @@ struct SingctlPreviewMain {
         Task { await store.pollOnceForHarness() }
         waitUntil { store.status.mode == "off" && picker.selectedSegment == 0 }
 
-        // The confirmation dialog can decline a selection without changing
-        // the bound value. Exercise that path without opening a modal alert.
         let unchanged = Binding(get: { "off" }, set: { _ in })
         let rejected = SegmentedControl(options: [.init("off", "Off"), .init("vpn", "VPN")], selection: unchanged)
         let native = NSSegmentedControl(labels: ["Off", "VPN"], trackingMode: .selectOne, target: nil, action: nil)
         native.selectedSegment = 1
         rejected.makeCoordinator().choose(native)
         precondition(native.selectedSegment == 0)
+
+        // Offline after last active: LiveStore keeps the last snapshot's mode
+        // internally, but the derived presentation must be unavailable and
+        // telemetry must be marked stale.
+        backend.currentStatus.mode = "vpn"
+        store.resetDueTimesForHarness()
+        Task { await store.pollOnceForHarness() }
+        waitUntil {
+            backend.currentStatus.mode == "vpn"
+                && store.daemonRunning
+                && store.modePresentation == .active(mode: "vpn")
+        }
+        precondition(store.modePresentation.isAssertingActiveRouting)
+        backend.failStatus = true
+        Task { await store.pollOnceForHarness() }
+        waitUntil { !store.daemonRunning }
+        precondition(store.status.mode == "vpn", "Store keeps the last STATUS snapshot while offline")
+        precondition(store.modePresentation == .offline)
+        precondition(store.modePresentation.title == "Unavailable")
+        precondition(!store.modePresentation.title.contains("VPN active"))
+        precondition(!store.modePresentation.isAssertingActiveRouting)
+        precondition(store.telemetryIsStale)
+        precondition(store.modePresentation.scope.contains("not confirmed"))
+
+        // Acknowledgement must publish the derived change (switching -> active),
+        // and rollback must restore the previous confirmed mode.
+        let ackStore = LiveStore.previewSnapshot(
+            backend: DemoBackend(),
+            status: DaemonStatus(
+                pid: 1, mode: "proxy", startedAt: "2026-12-21T10:00:00Z",
+                ciscoActive: false, proxyBypass: false, physIface: "en0",
+                netextSupported: true, netextAvailable: false
+            ),
+            trafficSamples: [], totalUp: 0, totalDown: 0, connections: [], latency: .empty
+        )
+        precondition(ackStore.modePresentation == .active(mode: "proxy"))
+        var ackNotifications = 0
+        let ackCancellable = ackStore.objectWillChange.sink { ackNotifications += 1 }
+        let change = ackStore.optimisticallySetMode("vpn")
+        precondition(ackNotifications > 0)
+        precondition(ackStore.modePresentation == .switching(target: "vpn"))
+        precondition(ackStore.modePresentation.title == "Switching to VPN…")
+        precondition(!ackStore.modePresentation.isAssertingActiveRouting)
+        let beforeAck = ackNotifications
+        ackStore.confirmOptimisticStatus(change)
+        precondition(ackNotifications > beforeAck, "Acknowledgement must publish the derived presentation change")
+        precondition(!ackStore.hasPendingModeChange)
+        precondition(ackStore.modePresentation == .active(mode: "vpn"))
+        precondition(ackStore.modePresentation.isAssertingActiveRouting)
+        let rollback = ackStore.optimisticallySetMode("off")
+        precondition(ackStore.modePresentation == .switching(target: "off"))
+        precondition(ackStore.modePresentation.title == "Switching to Off…")
+        ackStore.restoreOptimisticStatus(rollback)
+        precondition(ackStore.modePresentation == .active(mode: "vpn"))
+        _ = ackCancellable
+
         print("Dashboard mode switch checks passed")
     }
 
@@ -227,8 +337,6 @@ struct SingctlPreviewMain {
             await Task.yield()
 
             backend.suspendLatency = false
-            // Resume establishes a fresh counter baseline; the following
-            // cycle then exercises the unchanged-counter zero-rate sample.
             store.setWindowVisible(false)
             store.setWindowVisible(true)
             store.resetDueTimesForHarness()
@@ -271,7 +379,6 @@ struct SingctlPreviewMain {
             await restartStore.pollOnceForHarness()
             restartLogs.drainStoreConsoleForHarness()
             precondition(restartLogs.lineCountForHarness == 1)
-            // Replacement while continuously online must reset the cursor.
             restartBackend.currentStatus = DaemonStatus(
                 pid: 8, mode: "proxy", startedAt: "2026-09-21T09:00:00Z",
                 ciscoActive: false, proxyBypass: false, physIface: "en0",
@@ -289,10 +396,136 @@ struct SingctlPreviewMain {
         }
         RunLoop.main.run()
     }
+
+    /// Lays out every screen with the same in-memory fixtures used for
+    /// captures, without opening a visible window or invoking screencapture.
+    @MainActor
+    private static func runScreenChecks() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
+            fputs("Screen fixture checks stalled\n", stderr)
+            exit(1)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        InstalledApps.harnessApps = [
+            InstalledApp(name: "Safari", bundleID: "com.apple.Safari", path: "/Applications/Safari.app"),
+            InstalledApp(name: "Mail", bundleID: "com.apple.mail", path: "/Applications/Mail.app"),
+            InstalledApp(name: "Terminal", bundleID: "com.apple.Terminal", path: "/Applications/Terminal.app"),
+            InstalledApp(name: "Notes", bundleID: "com.apple.Notes", path: "/Applications/Notes.app"),
+        ]
+        SystemExtensionActivator.shared.setStatusForHarness(.needsUserApproval)
+        let requiredAppVerbs: Set<String> = ["APP-LIST", "APP-LIST-ROUTED", "APP-LIST-PROXIED"]
+
+        for section in Section.allCases {
+            let controlState = PreviewControlState()
+            let control = ControlClient(
+                endpointProvider: { Self.fixtureEndpoint },
+                transportOverride: { _, verb, _ in
+                    controlState.mark(verb)
+                    return Self.fixtureReply(for: verb)
+                }
+            )
+            let backend = DemoBackend(appsReady: { controlState.hasAll(requiredAppVerbs) })
+            let store = LiveStore.previewSnapshot(
+                backend: backend, status: DemoBackend.status,
+                trafficSamples: DemoBackend.trafficSamples,
+                totalUp: 4_821_540_864, totalDown: 18_704_842_752,
+                connections: DemoBackend.connections.connRows,
+                latency: DemoBackend.latency
+            )
+            let content = RootView(initialSection: section)
+                .environmentObject(store)
+                .environment(\.backend, backend)
+                .environment(\.controlClient, control)
+                .appTheme()
+                .environment(\.controlActiveState, .key)
+            let hosting = NSHostingView(rootView: content)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 1120, height: 760),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.layoutIfNeeded()
+
+            let deadline = Date(timeIntervalSinceNow: 4)
+            while Date() < deadline {
+                let ready = backend.isReady(for: section)
+                    && (section != .apps || controlState.hasAll(requiredAppVerbs))
+                if ready { break }
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+                window.layoutIfNeeded()
+            }
+            precondition(backend.isReady(for: section), "Fixture did not load for \(section.rawValue)")
+            if section == .apps {
+                precondition(controlState.hasAll(requiredAppVerbs), "App fixture control verbs did not load")
+            }
+            if section == .logs {
+                let probe = LogsModel()
+                probe.start(store: store)
+                precondition(probe.lineCountForHarness == 8, "Logs fixture did not seed in-memory lines")
+                probe.stop()
+            }
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+            hosting.layoutSubtreeIfNeeded()
+            window.contentView = nil
+        }
+        print("Screen fixture checks passed for \(Section.allCases.count) screens")
+        exit(0)
+    }
+
+    /// Local persistence checks using a disposable preview suite — never
+    /// production UserDefaults. Also checks the fixture singleton writes only
+    /// to its own suite and that System is the default (so `--appearance` is
+    /// not overridden by a stored preference).
+    @MainActor
+    private static func runThemeChecks() {
+        let suite = "com.singctl.preview.theme-checks"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            fputs("Could not open preview theme suite\n", stderr)
+            exit(1)
+        }
+        defaults.removePersistentDomain(forName: suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            UserDefaults(suiteName: "com.singctl.preview.fixture")?
+                .removePersistentDomain(forName: "com.singctl.preview.fixture")
+        }
+
+        let prefs = AppPreferences(defaults: defaults, readsLoginItemStatus: false)
+        precondition(prefs.appearanceMode == .system, "System must be the default appearance")
+        precondition(prefs.preferredColorScheme == nil, "System must not inject a color scheme")
+
+        prefs.appearanceMode = .light
+        precondition(prefs.preferredColorScheme == .light)
+        let reloadedLight = AppPreferences(defaults: defaults, readsLoginItemStatus: false)
+        precondition(reloadedLight.appearanceMode == .light, "Light selection must persist")
+
+        reloadedLight.appearanceMode = .dark
+        let reloadedDark = AppPreferences(defaults: defaults, readsLoginItemStatus: false)
+        precondition(reloadedDark.appearanceMode == .dark, "Dark selection must persist")
+        precondition(reloadedDark.preferredColorScheme == .dark)
+
+        defaults.set("not-a-theme", forKey: AppPreferences.appearanceDefaultsKey)
+        let invalidFallback = AppPreferences(defaults: defaults, readsLoginItemStatus: false)
+        precondition(invalidFallback.appearanceMode == .system, "Invalid stored value must fall back to System")
+
+        // Fixture singleton must use the preview suite, never production defaults.
+        let standardBefore = UserDefaults.standard.string(forKey: AppPreferences.appearanceDefaultsKey)
+        let fixture = AppPreferences.shared
+        precondition(fixture.appearanceMode == .system)
+        fixture.appearanceMode = .dark
+        let fixtureReloaded = AppPreferences.shared
+        precondition(fixtureReloaded.appearanceMode == .dark)
+        precondition(UserDefaults.standard.string(forKey: AppPreferences.appearanceDefaultsKey) == standardBefore,
+                     "Preview fixture must not write production defaults")
+        fixture.appearanceMode = .system
+
+        print("Theme persistence checks passed")
+    }
 }
 
 /// A borderless screenshot canvas has no title bar to make it key by default.
-/// Let it become key so native controls use their normal active appearance.
 private final class PreviewWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 }
@@ -309,6 +542,17 @@ private struct CaptureOptions {
             return arguments[i + 1]
         }
         switch value(after: "--screen") {
+        case "dashboard": section = .dashboard
+        case "proxies": section = .proxies
+        case "sysproxy", "sys-proxy", "system-proxy", "sysProxy", "systemproxy": section = .sysProxy
+        #if !APPSTORE
+        case "connections": section = .connections
+        case "apps": section = .apps
+        #endif
+        case "keys": section = .keys
+        #if !APPSTORE
+        case "logs": section = .logs
+        #endif
         case "settings": section = .settings
         default: section = .dashboard
         }
@@ -321,9 +565,7 @@ private struct CaptureOptions {
     }
 }
 
-/// Presentation-only backdrop around the actual RootView. It contains no
-/// product controls or claims; its gradients and shapes are rendered by
-/// SwiftUI as part of the PNG rather than edited into a captured bitmap.
+/// Presentation-only backdrop around the actual RootView.
 private struct PreviewPresentation<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     private let content: Content
@@ -352,11 +594,7 @@ private struct PreviewPresentation<Content: View>: View {
 
                 content
                     .frame(width: proxy.size.width - 144, height: proxy.size.height - 144)
-                    // RootView normally receives this from the WindowGroup's
-                    // `containerBackground(for: .window)`. The standalone
-                    // renderer has no SwiftUI Scene, so supply the same
-                    // semantic window surface inside its clipped app frame.
-                    .background(Color.sBg)
+                    .background(Color.sCanvas)
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -373,10 +611,6 @@ private struct PreviewPresentation<Content: View>: View {
 
 private enum WindowCapture {
     static func png(window: NSWindow, output: URL) throws {
-        // `screencapture -l` asks WindowServer for exactly this process's
-        // borderless renderer window. It is needed because hosted SwiftUI
-        // materials are compositor-backed and appear black in NSView bitmap
-        // APIs on Xcode 26. No desktop pixels or other app windows are read.
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
         process.arguments = ["-x", "-l", String(window.windowNumber), output.path]
@@ -399,24 +633,93 @@ private enum WindowCapture {
     }
 }
 
+/// Tracks which fixture control verbs have answered; thread-safe because
+/// ControlClient invokes its transport off the main actor.
+private final class PreviewControlState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var verbs = Set<String>()
+
+    func mark(_ verb: String) {
+        lock.lock()
+        verbs.insert(verb)
+        lock.unlock()
+    }
+
+    func hasAll(_ required: Set<String>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return required.isSubset(of: verbs)
+    }
+}
+
+// MARK: - Fixture model initializers
+
+extension ConnectionRow {
+    init(
+        id: String, app: String, process: String, host: String, port: String,
+        network: String, rule: String, chain: [String], upload: Int64,
+        download: Int64, start: String
+    ) {
+        self.id = id
+        self.app = app
+        self.process = process
+        self.host = host
+        self.port = port
+        self.network = network
+        self.rule = rule
+        self.chain = chain
+        self.upload = upload
+        self.download = download
+        self.start = start
+    }
+}
+
+extension Subscription {
+    init(
+        url: String, title: String, addedAtRaw: String, lastUpdateRaw: String,
+        lastError: String, links: [String], meta: SubscriptionMeta
+    ) {
+        self.url = url
+        self.title = title
+        self.addedAtRaw = addedAtRaw
+        self.lastUpdateRaw = lastUpdateRaw
+        self.lastError = lastError
+        self.links = links
+        self.meta = meta
+    }
+}
+
 /// Fixed, in-memory data for every Backend requirement. Methods are async so
 /// the genuine screens exercise their normal read paths, but none performs IO.
 @MainActor
 private final class DemoBackend: Backend {
+    private let appsReady: () -> Bool
     private var didReadSettings = false
     private var didReadSystemProxy = false
-    private var didReadConnectionsDetail = false
+    private var didReadSystemProxyConfig = false
+    private(set) var proxyGroupCalls = 0
+    private(set) var keysGetCalls = 0
+    private(set) var subListCalls = 0
+    private(set) var connectionsDetailCalls = 0
+    private(set) var firewallListCalls = 0
+
+    init(appsReady: @escaping () -> Bool = { true }) {
+        self.appsReady = appsReady
+    }
+
     static let status = DaemonStatus(
         pid: 4242, mode: "proxy", startedAt: "2026-09-20T09:00:00Z",
         ciscoActive: false, proxyBypass: false, physIface: "en0",
-        netextSupported: true, netextAvailable: true
+        netextSupported: true, netextAvailable: false
     )
     var currentStatus: DaemonStatus = DemoBackend.status
+
     static let latency = Latency(selected: "Stockholm", rows: [
         LatencyRow(tag: "Stockholm", delay: 42, selected: true),
         LatencyRow(tag: "Helsinki", delay: 56, selected: false),
         LatencyRow(tag: "Frankfurt", delay: 73, selected: false),
     ])
+
     static let connections = ClashConnections(
         downloadTotal: 18_704_842_752, uploadTotal: 4_821_540_864,
         connections: [
@@ -427,14 +730,87 @@ private final class DemoBackend: Backend {
             ),
         ]
     )
+
     static let trafficSamples: [(up: Double, down: Double)] = [
         (80_000, 420_000), (120_000, 710_000), (95_000, 610_000), (180_000, 1_020_000),
         (160_000, 840_000), (240_000, 1_320_000), (210_000, 1_080_000), (190_000, 970_000),
     ]
-    private let settings = Settings(
+
+    private var settings = Settings(
         socksPort: 1080, clashEnabled: true, clashAddr: "127.0.0.1:9090",
         urlTestURL: "https://www.gstatic.com/generate_204", urlTestInterval: "3m",
         urlTestTolerance: 50, saveProfile: true, autostartMode: "proxy"
+    )
+
+    private var currentProxyGroup = ProxyGroup(
+        available: true, auto: false, selected: "Stockholm", members: [
+            ProxyGroupMember(tag: "Stockholm", index: 1, name: "Stockholm 01", delay: 42),
+            ProxyGroupMember(tag: "Helsinki", index: 2, name: "Helsinki 02", delay: 56),
+            ProxyGroupMember(tag: "Frankfurt", index: 3, name: "Frankfurt 03", delay: 73),
+            ProxyGroupMember(tag: "Amsterdam", index: 4, name: "Amsterdam 04", delay: 68),
+            ProxyGroupMember(tag: "London", index: 5, name: "London 05", delay: 0, error: "timeout"),
+        ]
+    )
+
+    private static let subscriptionOwnedLink =
+        "vless://22222222-2222-4222-8222-222222222222@london.example.net:443#London 05"
+    private var keys: [String] = [
+        "vless://11111111-1111-4111-8111-111111111111@stockholm.example.net:443#Stockholm 01",
+        "trojan://secret@helsinki.example.net:443#Helsinki 02",
+        "[Interface]\nPrivateKey = placeholder\nAddress = 10.0.0.2/32\n[Peer]\nEndpoint = wg.example.net:51820",
+        DemoBackend.subscriptionOwnedLink,
+    ]
+    private var subscriptions: [Subscription] = [
+        Subscription(
+            url: "https://sub.example.net/feed", title: "Example subscription",
+            addedAtRaw: "", lastUpdateRaw: "2026-12-20T09:00:00Z", lastError: "",
+            links: [DemoBackend.subscriptionOwnedLink],
+            meta: SubscriptionMeta(
+                title: "Example", updateIntervalNanos: 0, upload: 0, download: 0,
+                total: 0, expireRaw: ""
+            )
+        ),
+    ]
+
+    private var currentSysProxyStatus = SysProxyStatus(
+        mode: "off", pacServerUp: false, service: "Wi-Fi", pacURL: "", domains: 0,
+        savedMode: "exclude"
+    )
+
+    private var firewallRules: [FirewallRule] = [
+        FirewallRule(id: "fw-1", action: "block", domain: "ads.example.com", cidr: nil, process: nil),
+    ]
+
+    private let previewConnections = ConnectionsPayload(
+        state: .active,
+        rows: [
+            ConnectionRow(
+                id: "conn-1", app: "Safari", process: "Safari", host: "example.com", port: "443",
+                network: "TCP", rule: "MATCH", chain: ["Stockholm"], upload: 32_000,
+                download: 1_200_000, start: "2026-12-21T10:20:00Z"
+            ),
+            ConnectionRow(
+                id: "conn-2", app: "Mail", process: "Mail", host: "mail.example.org", port: "443",
+                network: "TCP", rule: "MATCH", chain: ["Stockholm"], upload: 20_000,
+                download: 258_000, start: "2026-12-21T10:21:00Z"
+            ),
+            ConnectionRow(
+                id: "conn-3", app: "Notes", process: "Notes", host: "sync.example.net", port: "443",
+                network: "TCP", rule: "MATCH", chain: ["Stockholm"], upload: 16_000,
+                download: 162_000, start: "2026-12-21T10:22:00Z"
+            ),
+        ],
+        apps: [
+            ConnectionAppTotal(app: "Safari", upload: 32_000, download: 1_200_000, count: 1),
+            ConnectionAppTotal(app: "Mail", upload: 20_000, download: 258_000, count: 1),
+            ConnectionAppTotal(app: "Notes", upload: 16_000, download: 162_000, count: 1),
+        ],
+        dests: [
+            ConnectionDestTotal(host: "example.com", upload: 32_000, download: 1_200_000, count: 1),
+            ConnectionDestTotal(host: "mail.example.org", upload: 20_000, download: 258_000, count: 1),
+            ConnectionDestTotal(host: "sync.example.net", upload: 16_000, download: 162_000, count: 1),
+        ],
+        detail: nil
     )
 
     private(set) var trafficCalls = 0
@@ -442,10 +818,12 @@ private final class DemoBackend: Backend {
     private(set) var connectionsCalls = 0
     private(set) var latencyCalls = 0
     var suspendLatency = false
+    var failStatus = false
     private var latencyContinuation: CheckedContinuation<Latency, Never>?
 
     func status() async throws -> DaemonStatus {
         statusCalls += 1
+        if failStatus { throw ControlClientError.noDaemon }
         return currentStatus
     }
     var onSetMode: ((String) async throws -> Void)?
@@ -474,51 +852,103 @@ private final class DemoBackend: Backend {
         return Self.connections
     }
     func connectionsDetail() async throws -> ConnectionsPayload {
-        didReadConnectionsDetail = true
-        return ConnectionsPayload(state: .active, rows: [], apps: [], dests: [], detail: nil)
+        connectionsDetailCalls += 1
+        return previewConnections
     }
     func closeConnection(_ id: String) async throws {}
     func proxyGroup() async throws -> ProxyGroup {
-        ProxyGroup(available: true, auto: true, selected: "Stockholm", members: [
-            ProxyGroupMember(tag: "Stockholm", index: 1, name: "Stockholm", delay: 42),
-            ProxyGroupMember(tag: "Helsinki", index: 2, name: "Helsinki", delay: 56),
-            ProxyGroupMember(tag: "Frankfurt", index: 3, name: "Frankfurt", delay: 73),
-        ])
+        proxyGroupCalls += 1
+        return currentProxyGroup
     }
-    func proxySelect(_ tag: String) async throws {}
-    func keysGet() async throws -> [String] { [] }
-    func keysAdd(_ link: String) async throws {}
-    func keysAddConfig(_ config: String) async throws {}
-    func keysRemove(_ index: Int) async throws {}
-    func keysRename(_ index: Int, _ name: String) async throws {}
-    func subList() async throws -> [Subscription] { [] }
+    func proxySelect(_ tag: String) async throws {
+        if tag == "auto" {
+            currentProxyGroup.auto = true
+        } else if currentProxyGroup.members.contains(where: { $0.tag == tag }) {
+            currentProxyGroup.auto = false
+            currentProxyGroup.selected = tag
+        }
+    }
+    func keysGet() async throws -> [String] {
+        keysGetCalls += 1
+        return keys
+    }
+    func keysAdd(_ link: String) async throws { keys.append(link) }
+    func keysAddConfig(_ config: String) async throws { keys.append(config) }
+    func keysRemove(_ index: Int) async throws {
+        if keys.indices.contains(index) { keys.remove(at: index) }
+    }
+    func keysRename(_ index: Int, _ name: String) async throws {
+        guard keys.indices.contains(index) else { return }
+        if keys[index].contains("[Interface]") { return }
+        if let hash = keys[index].firstIndex(of: "#") {
+            keys[index] = String(keys[index][..<hash]) + "#" + name
+        } else {
+            keys[index] += "#" + name
+        }
+    }
+    func subList() async throws -> [Subscription] {
+        subListCalls += 1
+        return subscriptions
+    }
     func subAdd(_ url: String) async throws {}
-    func subRemove(_ url: String) async throws {}
+    func subRemove(_ url: String) async throws { subscriptions.removeAll { $0.url == url } }
     func subUpdate() async throws -> Int { 0 }
     func settingsGet() async throws -> Settings {
         didReadSettings = true
         return settings
     }
-    func settingsSet(_ settings: Settings) async throws {}
+    func settingsSet(_ settings: Settings) async throws { self.settings = settings }
     func sysProxyStatus() async throws -> SysProxyStatus {
         didReadSystemProxy = true
-        return SysProxyStatus(mode: "exclude", pacServerUp: true, service: "Wi-Fi", pacURL: "http://127.0.0.1:21080/proxy.pac", domains: 42)
+        return currentSysProxyStatus
     }
-    func sysProxyConfig() async throws -> String { "[settings]\nmode = exclude" }
-    func sysProxySet(mode: String) async throws {}
+    func sysProxyConfig() async throws -> String {
+        didReadSystemProxyConfig = true
+        return "[settings]\nmode = exclude\n\n[proxy]\nlocalhost = 127.0.0.1:1080\n"
+    }
+    func sysProxySet(mode: String) async throws {
+        currentSysProxyStatus.mode = mode
+        currentSysProxyStatus.savedMode = mode
+        currentSysProxyStatus.pacServerUp = mode != "off"
+        currentSysProxyStatus.pacURL = mode == "off" ? "" : "http://127.0.0.1:21080/proxy.pac"
+    }
     func sysProxyImport(_ text: String) async throws {}
-    func firewallList() async throws -> [FirewallRule] { [] }
-    func firewallAdd(_ rule: FirewallRule) async throws -> FirewallRule { rule }
-    func firewallRemove(_ id: String) async throws {}
+    func firewallList() async throws -> [FirewallRule] {
+        firewallListCalls += 1
+        return firewallRules
+    }
+    func firewallAdd(_ rule: FirewallRule) async throws -> FirewallRule {
+        var added = rule
+        if added.id.isEmpty { added.id = "fw-\(firewallRules.count + 1)" }
+        firewallRules.append(added)
+        return added
+    }
+    func firewallRemove(_ id: String) async throws {
+        firewallRules.removeAll { $0.id == id }
+    }
 
     func isReady(for section: Section) -> Bool {
         switch section {
-        case .settings:
-            didReadSettings && didReadSystemProxy
         case .dashboard:
-            didReadConnectionsDetail
-        default:
-            true
+            return true
+        case .proxies:
+            return proxyGroupCalls > 0
+        case .sysProxy:
+            return didReadSystemProxy && didReadSystemProxyConfig
+        #if !APPSTORE
+        case .connections:
+            return connectionsDetailCalls > 0 && firewallListCalls > 0
+        case .apps:
+            return appsReady()
+        #endif
+        case .keys:
+            return keysGetCalls > 0 && subListCalls > 0
+        #if !APPSTORE
+        case .logs:
+            return true
+        #endif
+        case .settings:
+            return didReadSettings && didReadSystemProxy
         }
     }
 }

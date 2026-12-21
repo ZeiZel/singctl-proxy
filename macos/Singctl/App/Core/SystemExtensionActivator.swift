@@ -40,17 +40,22 @@ final class SystemExtensionActivator: NSObject, ObservableObject {
 
         var label: String {
             switch self {
-            case .idle: return "Not installed"
+            case .idle: return "Not requested"
             case .requesting: return "Requesting…"
-            case .needsUserApproval: return "Waiting for approval in System Settings"
-            case .activated: return "Active"
-            case .activatedPendingReboot: return "Active after reboot"
+            case .needsUserApproval: return "Approval required"
+            case .activated: return "Activated in macOS"
+            case .activatedPendingReboot: return "Activated — reboot required"
             case .failed(let message): return message
             }
         }
     }
 
     @Published private(set) var status: Status = .idle
+
+    #if SCREENSHOT_HARNESS
+    /// Preview-only fixture state injection; never used by shipping targets.
+    func setStatusForHarness(_ status: Status) { self.status = status }
+    #endif
 
     private let log = OSLog(subsystem: "com.singctl.proxy", category: "sysext")
 

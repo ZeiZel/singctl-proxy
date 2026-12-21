@@ -1,21 +1,15 @@
 // Theme.swift
 //
-// The design system's tokens: palette, spacing/radius scale, and small
-// formatting helpers shared by every screen. Originally mirrored gui/
-// frontend's Tailwind theme with a hardcoded dark palette; the `s*` names
-// are now backed by semantic/adaptive system colors so the app follows the
-// OS's Light/Dark appearance and window vibrancy instead of forcing dark.
-// Call sites (`Color.sText`, `Tone.ok`, …) are unchanged — only what they
-// resolve to changed.
+// The design system's tokens: palette, spacing/radius scale, typography, and
+// small formatting helpers shared by every screen. The semantic `s*` colors
+// resolve from the Light/Dark hex pairs below using the effective appearance,
+// so the app follows the user's System/Light/Dark selection without relying
+// on system accent/background colors.
 
 import SwiftUI
 import AppKit
 
-// MARK: - Palette
-
 extension NSColor {
-    /// Parses a "#RRGGBB" or "#RRGGBBAA" hex string. Unrecognized input
-    /// falls back to opaque black rather than crashing.
     convenience init(hex: Int) {
         let r = CGFloat((hex >> 16) & 0xFF) / 255
         let g = CGFloat((hex >> 8) & 0xFF) / 255
@@ -26,9 +20,6 @@ extension NSColor {
 
 extension Color {
 
-    /// Parses a "#RRGGBB" or "#RRGGBBAA" hex string. Unrecognized input
-    /// falls back to opaque black rather than crashing. Still used by chart
-    /// code that wants a fixed color regardless of appearance.
     init(hex: String) {
         var s = hex.trimmingCharacters(in: .whitespacesAndNewlines)
         s.removeAll { $0 == "#" }
@@ -38,7 +29,7 @@ extension Color {
         switch s.count {
         case 8:
             (r, g, b, a) = ((v >> 24) & 0xFF, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
-        default: // 6 or unrecognized
+        default:
             (r, g, b, a) = ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF, 0xFF)
         }
         self.init(
@@ -48,11 +39,7 @@ extension Color {
         )
     }
 
-    /// Builds an appearance-adaptive color from a light-mode and dark-mode
-    /// hex value (e.g. `0xECEDF1`). Used to define the soft-indigo pastel
-    /// palette below — every token picks its light or dark hex depending on
-    /// the window's current `NSAppearance`, the same way system dynamic
-    /// colors work, but with our own hand-tuned values instead of AppKit's.
+    /// Builds an appearance-adaptive color from light/dark hex values.
     static func dyn(light: Int, dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -61,34 +48,35 @@ extension Color {
         })
     }
 
-    // Base surfaces use AppKit's semantic colors so the hierarchy follows
-    // the user's appearance, contrast, and accessibility settings.
-    static let sBg = Color(nsColor: .windowBackgroundColor)
-    static let sBgSoft = Color(nsColor: .underPageBackgroundColor)
-    static let sPanel = Color(nsColor: .controlBackgroundColor)
-    static let sPanelRaised = Color(nsColor: .textBackgroundColor)
-    static let sBorder = Color(nsColor: .separatorColor)
+    // MARK: - Design 1.17.0 palette
 
-    // Accents / semantic tones — a single soft-indigo accent plus muted
-    // (not vivid) semantic colors, all adaptive between Light and Dark.
-    static let sAccent = Color.dyn(light: 0x5B67D8, dark: 0x7C88E8)
-    static let sAccentSoft = Color.sAccent.opacity(0.5)
-    static let sOk = Color.dyn(light: 0x3F9E77, dark: 0x6FBF9A)
-    static let sWarn = Color.dyn(light: 0xC79350, dark: 0xE0B173)
-    static let sDanger = Color.dyn(light: 0xCE6B78, dark: 0xE1808C)
+    static let sCanvas = Color.dyn(light: 0xF5F7FB, dark: 0x10141B)
+    static let sBg = sCanvas
+    static let sSidebar = Color.dyn(light: 0xECF0F6, dark: 0x151B24)
+    static let sPanel = Color.dyn(light: 0xFFFFFF, dark: 0x1A222E)
+    static let sPanelRaised = sPanel
+    static let sSoft = Color.dyn(light: 0xEDF2F8, dark: 0x222E3D)
+    static let sBgSoft = sSoft
+    static let sBorder = Color.dyn(light: 0xDFE5ED, dark: 0x2B3746)
+    static let sText = Color.dyn(light: 0x172239, dark: 0xF2F6FA)
+    static let sTextDim = Color.dyn(light: 0x53647B, dark: 0xA2B2C4)
+    static let sTextFaint = Color.dyn(light: 0x7B899D, dark: 0x7E8DA2)
 
-    // Text — soft near-black/near-white, never pure #000/#fff.
-    static let sText = Color.dyn(light: 0x23262E, dark: 0xE7E8EC)
-    static let sTextDim = Color.dyn(light: 0x61656F, dark: 0x9A9FAC)
-    static let sTextFaint = Color.dyn(light: 0x9AA0AC, dark: 0x6C7280)
+    static let sAccent = Color.dyn(light: 0x225BC1, dark: 0x87B4FF)
+    static let sAccentSoft = sAccent.opacity(0.14)
+    static let sSelected = Color.dyn(light: 0xD6E5FF, dark: 0x233D60)
+    static let sPrimary = Color.dyn(light: 0x295FCD, dark: 0x396BD5)
+
+    static let sOk = Color.dyn(light: 0x007F70, dark: 0x48D4B1)
+    static let sUpload = Color.dyn(light: 0x386DDE, dark: 0x80ABFF)
+    static let sWarn = Color.dyn(light: 0x935207, dark: 0xE7B36A)
+    static let sDanger = Color.dyn(light: 0xB73338, dark: 0xF08A8F)
 }
 
 // MARK: - Tone
 
-/// A semantic color used by `Badge`, `StatusDot`, `StatTile`, etc. — keeps
-/// call sites free of raw `Color` literals.
 enum Tone {
-    case `default`, dim, accent, ok, warn, danger
+    case `default`, dim, accent, ok, warn, danger, upload
 
     var color: Color {
         switch self {
@@ -98,14 +86,13 @@ enum Tone {
         case .ok: return .sOk
         case .warn: return .sWarn
         case .danger: return .sDanger
+        case .upload: return .sUpload
         }
     }
 }
 
 // MARK: - Metrics
 
-/// Spacing scale, in points. Mirrors the web GUI's `Stack`/`Box` gap tokens
-/// (xs/sm/md/lg).
 enum Spacing {
     static let xs: CGFloat = 4
     static let sm: CGFloat = 8
@@ -114,55 +101,73 @@ enum Spacing {
     static let xl: CGFloat = 32
     static let xxl: CGFloat = 48
     /// Inner padding of `Card` (between the card edge and its content).
-    static let cardPad: CGFloat = 20
+    static let cardPad: CGFloat = 24
+    /// Standard screen gutter and card-to-card gap.
+    static let screen: CGFloat = 30
+    static let cardGap: CGFloat = 18
 }
 
-/// Corner-radius scale. `.card` mirrors Tailwind's `rounded-card` (12px).
 enum Radius {
-    static let sm: CGFloat = 6
+    static let sm: CGFloat = 8
     static let md: CGFloat = 9
-    static let card: CGFloat = 12
+    static let card: CGFloat = 16
+    static let action: CGFloat = 9
 }
 
 // MARK: - Typography
 
-/// Shared font tokens. Components use semantic macOS styles so hierarchy and
-/// accessibility scaling remain consistent across screens.
 extension Font {
-    // Semantic macOS styles preserve hierarchy and Dynamic Type/accessibility scaling.
-    static let appTitle = Font.title2.weight(.semibold)
-    static let appHeadline = Font.headline
-    static let appValue = Font.body.monospacedDigit()
-    static let appBody = Font.body
-    static let appSecondary = Font.callout
-    static let appCaption = Font.caption
+    static let appTitle = Font.system(size: 26, weight: .semibold)
+    static let appHeading = Font.system(size: 18, weight: .semibold)
+    static let appHeadline = Font.system(size: 15, weight: .semibold)
+    static let appValue = Font.system(size: 18, weight: .semibold).monospacedDigit()
+    static let appBody = Font.system(size: 14)
+    static let appSecondary = Font.system(size: 13)
+    static let appCaption = Font.system(size: 12)
 }
 
 // MARK: - Scene modifier
 
-/// Root-level hook for app-wide appearance. This is the ONE place the app's
-/// accent tint is set — applying `Color.sAccent` here means every default
-/// `.tint`-driven control (prominent buttons, selection, toggles, …) picks
-/// up the same soft-indigo accent instead of the raw system blue.
+/// Root-level hook for app-wide tint and the user's System/Light/Dark choice.
+/// System passes `nil`, which keeps an outer `preferredColorScheme` (the
+/// preview harness's `--appearance`) in control.
 struct AppTheme: ViewModifier {
+    @ObservedObject private var prefs = AppPreferences.shared
+
     func body(content: Content) -> some View {
-        content.tint(Color.sAccent)
+        // Single modifier chain: branching on the optional scheme would give
+        // the root a different structural identity when toggling System ↔
+        // explicit appearance and drop unsaved state/navigation. An outer
+        // `preferredColorScheme` (PreviewHarness --appearance) still wins.
+        content
+            .tint(Color.sAccent)
+            .preferredColorScheme(prefs.preferredColorScheme)
     }
 }
 
 extension View {
-    /// Applies the app's root-level appearance hook. See `AppTheme`.
     func appTheme() -> some View { modifier(AppTheme()) }
+}
+
+// MARK: - Control styling helpers
+
+extension View {
+    /// Solid rounded input surface used by text fields and editors.
+    func softFieldSurface(cornerRadius: CGFloat = Radius.md) -> some View {
+        self
+            .background(Color.sSoft, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(Color.sBorder, lineWidth: 1)
+            )
+    }
 }
 
 // MARK: - Formatting helpers
 
-/// Byte/rate formatting shared by Dashboard-style stat tiles. Mirrors
-/// gui/frontend/src/shared/lib/format.ts's formatBytes/formatRate.
 enum ByteFormat {
     private static let units = ["B", "KB", "MB", "GB", "TB", "PB"]
 
-    /// Formats a cumulative byte count, e.g. `formatBytes(1536) == "1.5 KB"`.
     static func bytes(_ value: Int64) -> String {
         var v = Double(value)
         var unitIndex = 0
@@ -174,17 +179,12 @@ enum ByteFormat {
         return String(format: "%.\(decimals)f %@", v, units[unitIndex])
     }
 
-    /// Formats a byte-per-second rate, e.g. `formatRate(2048) == "2.0 KB/s"`.
     static func rate(_ value: Double) -> String {
         bytes(Int64(value.rounded())) + "/s"
     }
 }
 
-/// Duration formatting for connection age (Connections screen). Coarsest
-/// non-zero unit first, mirroring `ByteFormat`'s "one decimal, biggest unit
-/// that fits" spirit but for whole seconds/minutes/hours.
 enum DurationFormat {
-    /// Formats an elapsed interval, e.g. `short(75) == "1m 15s"`.
     static func short(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds >= 0 else { return "—" }
         let total = Int(seconds)
@@ -200,14 +200,13 @@ enum DurationFormat {
 // MARK: - App version
 
 extension Bundle {
-    /// The app's marketing version (CFBundleShortVersionString), e.g. "1.4.1",
-    /// shown in the sidebar footer and Settings → About. Falls back to "—" when
-    /// the key is somehow absent.
+    /// The app's marketing version (CFBundleShortVersionString), shown in the
+    /// sidebar footer and Settings → About.
     var appVersion: String {
         #if SCREENSHOT_HARNESS
-        // Keep the source-controlled fixture legible even though a command
-        // line target has no shipping app bundle. This matches App/Info.plist.
-        return "1.16.3"
+        // Keep the command-line fixture legible without a shipping app bundle.
+        // This matches App/Info.plist.
+        return "1.17.0"
         #else
         infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
         #endif

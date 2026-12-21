@@ -1,17 +1,10 @@
 // AppButton.swift
 //
-// The three button styles used across the app: primary (accent-filled),
-// danger (destructive actions), and ghost (bordered, low-emphasis). Wraps
-// native macOS button styles (`.borderedProminent` / `.bordered`) rather than
-// hand-drawn fills/borders.
+// Consistent solid rounded action buttons: primary blue, soft secondary
+// (ghost), and danger. Loading keeps the label and shows a compact spinner.
 
 import SwiftUI
 
-/// ```swift
-/// AppButton("Add key", icon: "plus") { addKey() }
-/// AppButton("Remove", kind: .danger, icon: "trash") { remove(app) }
-/// AppButton("Refresh", kind: .ghost, icon: "arrow.clockwise", isLoading: refreshing) { refresh() }
-/// ```
 struct AppButton: View {
     enum Kind { case primary, danger, ghost }
 
@@ -22,13 +15,6 @@ struct AppButton: View {
     var disabled: Bool = false
     let action: () -> Void
 
-    /// - Parameters:
-    ///   - title: Button label.
-    ///   - kind: Visual emphasis — `.primary`, `.danger`, or `.ghost`.
-    ///   - icon: Optional leading SF Symbol.
-    ///   - isLoading: Shows a small spinner instead of the icon and disables the button.
-    ///   - disabled: Disables the button (independent of `isLoading`).
-    ///   - action: Tap handler.
     init(
         _ title: String, kind: Kind = .primary, icon: String? = nil,
         isLoading: Bool = false, disabled: Bool = false, action: @escaping () -> Void
@@ -44,38 +30,79 @@ struct AppButton: View {
     private var isDisabled: Bool { disabled || isLoading }
 
     var body: some View {
-        Group {
-            switch kind {
-            case .primary:
-                button.buttonStyle(.borderedProminent).tint(Color.sAccent)
-            case .ghost:
-                button.buttonStyle(.bordered)
-            case .danger:
-                button.buttonStyle(.bordered).tint(Color.sDanger)
-            }
-        }
-        .controlSize(.regular)
-        .help(title)
-        .disabled(isDisabled)
-    }
-
-    private var button: some View {
         Button(role: kind == .danger ? .destructive : nil, action: action) {
             labelContent
         }
+        .buttonStyle(AppButtonStyle(kind: kind))
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.55 : 1)
+        .help(title)
     }
 
     @ViewBuilder
     private var labelContent: some View {
         if isLoading {
-            HStack(spacing: Spacing.xs) {
-                ProgressView().controlSize(.small)
-                Text(title).font(.appBody)
+            HStack(spacing: Spacing.sm) {
+                ProgressView().controlSize(.small).tint(foreground)
+                Text(title).font(.appSecondary.weight(.medium))
             }
         } else if let icon {
-            Label(title, systemImage: icon).font(.appBody)
+            Label(title, systemImage: icon)
+                .font(.appSecondary.weight(.medium))
+                .labelStyle(.titleAndIcon)
         } else {
-            Text(title).font(.appBody)
+            Text(title).font(.appSecondary.weight(.medium))
+        }
+    }
+
+    private var foreground: Color {
+        switch kind {
+        case .primary: return .white
+        case .ghost: return .sAccent
+        case .danger: return .sDanger
+        }
+    }
+}
+
+private struct AppButtonStyle: ButtonStyle {
+    let kind: AppButton.Kind
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(foreground)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 34)
+            .background(background.opacity(configuration.isPressed ? 0.78 : 1),
+                        in: RoundedRectangle(cornerRadius: Radius.action, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: Radius.action, style: .continuous)
+                    .strokeBorder(border.opacity(isEnabled ? 1 : 0.6), lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: Radius.action, style: .continuous))
+    }
+
+    private var foreground: Color {
+        switch kind {
+        case .primary: return .white
+        case .ghost: return .sAccent
+        case .danger: return .sDanger
+        }
+    }
+
+    private var background: Color {
+        switch kind {
+        case .primary: return .sPrimary
+        case .ghost: return .sSoft
+        case .danger: return Color.sDanger.opacity(0.10)
+        }
+    }
+
+    private var border: Color {
+        switch kind {
+        case .primary: return .clear
+        case .ghost: return .sBorder
+        case .danger: return Color.sDanger.opacity(0.25)
         }
     }
 }

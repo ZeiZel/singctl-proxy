@@ -55,6 +55,79 @@ struct LivePollingCadence: Equatable {
     }
 }
 
+/// User-facing routing state derived from the live daemon flag, the pending
+/// mode mutation token, and the last STATUS snapshot. Screens read this
+/// instead of raw `status.mode` so a stale snapshot cannot look active while
+/// offline or while a mode change is still awaiting confirmation.
+enum ModePresentation: Equatable {
+    case offline
+    case switching(target: String)
+    case active(mode: String)
+    case unknown
+
+    private static func label(_ mode: String) -> String {
+        switch mode {
+        case "off", "": return "Off"
+        case "proxy": return "Proxy"
+        case "vpn": return "VPN"
+        default: return mode
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .offline, .unknown:
+            return "Unavailable"
+        case .switching(let target):
+            return "Switching to \(Self.label(target))…"
+        case .active(let mode):
+            switch mode {
+            case "off", "": return "Off"
+            case "proxy": return "Proxy active"
+            case "vpn": return "VPN active"
+            default: return "Unavailable"
+            }
+        }
+    }
+
+    var scope: String {
+        switch self {
+        case .offline:
+            return "Daemon offline — routing status is not confirmed"
+        case .switching:
+            return "Waiting for the daemon to confirm the mode change"
+        case .unknown:
+            return "Routing mode is not confirmed"
+        case .active(let mode):
+            switch mode {
+            case "off", "": return "No traffic is being routed"
+            case "proxy": return "Apps pointed at the local proxy"
+            case "vpn": return "System-wide routing through singctl"
+            default: return "Routing mode is not confirmed"
+            }
+        }
+    }
+
+    /// Metrics from the last snapshot must not be presented as live while
+    /// offline, transitioning, or in an unrecognized mode.
+    var isTelemetryStale: Bool {
+        switch self {
+        case .active(let mode):
+            return !(mode == "off" || mode == "" || mode == "proxy" || mode == "vpn")
+        case .offline, .switching, .unknown:
+            return true
+        }
+    }
+
+    /// True only when confirmed by the daemon and not awaiting a mode change.
+    var isAssertingActiveRouting: Bool {
+        if case .active(let mode) = self {
+            return mode == "proxy" || mode == "vpn"
+        }
+        return false
+    }
+}
+
 @MainActor
 final class LiveStore: ObservableObject {
 
@@ -62,6 +135,25 @@ final class LiveStore: ObservableObject {
 
     private(set) var status: DaemonStatus = .empty
     private(set) var daemonRunning: Bool = false
+    var hasPendingModeChange: Bool { pendingOptimisticModeToken != nil }
+
+    /// Stable observable presentation for the Dashboard and menu popover.
+    /// Offline wins over a pending/optimistic snapshot so a stale last mode
+    /// can never be rendered as active.
+    var modePresentation: ModePresentation {
+        guard daemonRunning else { return .offline }
+        if pendingOptimisticModeToken != nil {
+            return .switching(target: status.mode.isEmpty ? "off" : status.mode)
+        }
+        switch status.mode {
+        case "off", "": return .active(mode: "off")
+        case "proxy": return .active(mode: "proxy")
+        case "vpn": return .active(mode: "vpn")
+        default: return .unknown
+        }
+    }
+
+    var telemetryIsStale: Bool { modePresentation.isTelemetryStale }
     /// Increments whenever a new daemon session is observed. Console line IDs
     /// are local to a daemon process and can restart at zero after install.
     private(set) var consoleGeneration = 0
@@ -258,6 +350,7 @@ final class LiveStore: ObservableObject {
     func confirmOptimisticStatus(_ change: OptimisticStatusChange) {
         guard pendingOptimisticModeToken == change.token else { return }
         pendingOptimisticModeToken = nil
+        objectWillChange.send()
     }
 
     /// Schedules an authoritative STATUS read without waiting for the next

@@ -23,15 +23,25 @@ enum InstalledApps {
         return dirs
     }
 
+    #if SCREENSHOT_HARNESS
+    /// Preview harness injects fixed installed-app fixtures so captures never
+    /// enumerate real application bundles.
+    nonisolated(unsafe) static var harnessApps: [InstalledApp] = []
+    #endif
+
     /// Enumerates every .app bundle under the standard directories, resolving
     /// each one's display name and bundle ID from Info.plist. Entries with no
     /// resolvable bundle ID are skipped (routing needs one); bundle IDs are
     /// deduped in case the same app appears under more than one searched
     /// directory. Sorted case-insensitively by name, mirroring the Go version.
     static func scan() async -> [InstalledApp] {
+        #if SCREENSHOT_HARNESS
+        return harnessApps
+        #else
         await Task.detached(priority: .utility) {
             blockingScan()
         }.value
+        #endif
     }
 
     private static func blockingScan() -> [InstalledApp] {
