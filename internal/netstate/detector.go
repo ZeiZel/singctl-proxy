@@ -7,8 +7,17 @@ import (
 )
 
 // OurTunAddrPrefix is the IPv4 prefix of our own forwarder TUN (198.18.0.0/30,
-// decision D7). A tunnel carrying such an address is ours, not Cisco.
+// decision D7). A tunnel carrying the exact configured address is ours, not
+// Cisco; sharing the prefix alone is not sufficient.
 const OurTunAddrPrefix = "198.18.0."
+
+// Exact addresses configured on sing-box's TUN inbound (see
+// internal/singbox/generate.go tunAddress). Cleanup requires both the exact
+// IPv4 and this IPv6 as corroboration before treating an interface as ours.
+const (
+	OurTunIPv4 = "198.18.0.1"
+	OurTunIPv6 = "fdfe:dcba:9876::1"
+)
 
 // Detector produces a passive NetState snapshot from a read-only source.
 type Detector struct {

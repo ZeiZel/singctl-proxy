@@ -45,6 +45,14 @@ struct LivePollingCadence: Equatable {
             #else
             return Self(status: 3, traffic: 5, connections: 10, latency: 30, console: 5)
             #endif
+        case "stopping", "protecting", "vpn-lost":
+            // Safety states need a responsive STATUS loop (warning/teardown
+            // completion/recovery) without spending resources on telemetry.
+            #if APPSTORE
+            return Self(status: 3, traffic: 30, connections: 30, latency: 60)
+            #else
+            return Self(status: 3, traffic: 30, connections: 30, latency: 60, console: 15)
+            #endif
         default:
             #if APPSTORE
             return Self(status: 10, traffic: 30, connections: 30, latency: 60)
@@ -63,6 +71,9 @@ enum ModePresentation: Equatable {
     case offline
     case switching(target: String)
     case active(mode: String)
+    case stopping
+    case protecting
+    case vpnLost
     case unknown
 
     private static func label(_ mode: String) -> String {
@@ -80,6 +91,12 @@ enum ModePresentation: Equatable {
             return "Unavailable"
         case .switching(let target):
             return "Switching to \(Self.label(target))…"
+        case .stopping:
+            return "Stopping…"
+        case .protecting:
+            return "VPN lost — blocking (best effort)"
+        case .vpnLost:
+            return "VPN lost — NOT protected"
         case .active(let mode):
             switch mode {
             case "off", "": return "Off"
@@ -96,6 +113,12 @@ enum ModePresentation: Equatable {
             return "Daemon offline — routing status is not confirmed"
         case .switching:
             return "Waiting for the daemon to confirm the mode change"
+        case .stopping:
+            return "Shutting down routing; wait for Off before switching again"
+        case .protecting:
+            return "Best-effort blocking TUN active after VPN loss — only packets reaching it are rejected; no all-traffic/DNS guarantee and no protection if singctl stops. Retry VPN or switch Off"
+        case .vpnLost:
+            return "VPN tunnel lost and blocking is not active — traffic is NOT protected. Retry VPN or switch Off"
         case .unknown:
             return "Routing mode is not confirmed"
         case .active(let mode):
@@ -109,12 +132,12 @@ enum ModePresentation: Equatable {
     }
 
     /// Metrics from the last snapshot must not be presented as live while
-    /// offline, transitioning, or in an unrecognized mode.
+    /// offline, transitioning, stopped, or in an unrecognized mode.
     var isTelemetryStale: Bool {
         switch self {
         case .active(let mode):
             return !(mode == "off" || mode == "" || mode == "proxy" || mode == "vpn")
-        case .offline, .switching, .unknown:
+        case .offline, .switching, .stopping, .protecting, .vpnLost, .unknown:
             return true
         }
     }
@@ -124,6 +147,13 @@ enum ModePresentation: Equatable {
         if case .active(let mode) = self {
             return mode == "proxy" || mode == "vpn"
         }
+        return false
+    }
+
+    /// Mode buttons must stay inert while shutdown is in progress; the daemon
+    /// rejects changes during teardown so Off cannot appear to flip back.
+    var blocksModeChange: Bool {
+        if case .stopping = self { return true }
         return false
     }
 }
@@ -149,6 +179,9 @@ final class LiveStore: ObservableObject {
         case "off", "": return .active(mode: "off")
         case "proxy": return .active(mode: "proxy")
         case "vpn": return .active(mode: "vpn")
+        case "stopping": return .stopping
+        case "protecting": return .protecting
+        case "vpn-lost": return .vpnLost
         default: return .unknown
         }
     }

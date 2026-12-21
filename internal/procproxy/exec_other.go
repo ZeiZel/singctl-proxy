@@ -179,16 +179,6 @@ func MacBundleExe(appPath string) string {
 	return ""
 }
 
-// runCommand runs a command to completion (drives nft/ip in the Linux router).
-func runCommand(ctx context.Context, args []string) error {
-	if len(args) == 0 {
-		return nil
-	}
-	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
-	cmd.Env = stripMallocStackLogging(os.Environ())
-	return cmd.Run()
-}
-
 // mallocStackLoggingPrefix is the family of macOS malloc-debugging env vars
 // (MallocStackLogging, MallocStackLoggingNoCompact, MallocStackLoggingDirectory,
 // ...) that, once set in this process's own environment (Xcode/lldb often set
@@ -213,7 +203,7 @@ func stripMallocStackLogging(env []string) []string {
 }
 
 // processArgv recovers a running process's command line via ps. Quoting is not
-// preserved (best-effort), so it suits simple CLI apps. Works on macOS and Linux.
+// preserved (best-effort), so it suits simple CLI apps.
 func processArgv(ctx context.Context, pid int) ([]string, error) {
 	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
 	if err != nil {

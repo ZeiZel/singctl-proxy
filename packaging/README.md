@@ -14,15 +14,27 @@ console user). The `.dmg` is a drag-install of the app. Developer-ID
 distribution, **app sandbox off** (like clash-verge-rev).
 
 ```sh
-make build                       # CLI (real sing-box core, CGO)
-make app-macos                   # Singctl.app, signed at build time
-make release-macos RELEASE_VERSION=1.17.0
+make build-macos                 # universal CLI slices (arm64 + amd64, CGO=1, release tags)
+lipo -create bin/singctl-darwin-arm64 bin/singctl-darwin-amd64 -output bin/singctl-universal
+make app-macos                   # universal Singctl.app + embedded ProxyExtension, signed at build time
+make pkg-macos PKG_VERSION=1.17.0 CLI_BIN=bin/singctl-universal
 ```
+
+`make release-macos RELEASE_VERSION=1.17.0` wraps the whole flow: it builds
+both CGO slices via `make build-macos`, `lipo`s them into the universal
+`bin/singctl-universal` **before** signing/packaging, passes that path
+explicitly as `CLI_BIN` to `make pkg-macos`, builds the universal
+`arm64 + x86_64` app and `ProxyExtension`, then verifies every shipped artifact.
+The universal path is deliberately separate from the developer `bin/singctl`
+produced by `make build`, so a local thin build and a release do not collide.
 
 `Singctl.app` is already Developer-ID signed by `make app-macos` (manual
 signing pinned in `macos/Singctl/project.yml`); the installer step verifies it.
-The default release produces a locally signed `.pkg` and `.dmg` and does not
-submit either artifact for notarization. Signing is controlled by these vars:
+`pkg-macos` defaults to the universal CLI (`bin/singctl-universal`) and requires a universal app +
+embedded extension; it refuses arm64-only inputs so a release cannot silently
+ship a single-architecture CLI or extension. The default release produces a
+locally signed `.pkg` and `.dmg` and does not submit either artifact for
+notarization. Signing is controlled by these vars:
 
 | env | meaning |
 | --- | --- |
@@ -34,7 +46,10 @@ submit either artifact for notarization. Signing is controlled by these vars:
 The artifacts are `dist/singctl-1.17.0.pkg` and
 `dist/singctl-1.17.0.dmg`. The release script checks that the CLI, app,
 embedded system extension, package contents, build tags, and installer outputs
-all carry the requested version before it returns success.
+all carry the requested version before it returns success. It verifies both
+universal CLI slices (`lipo -thin` + `go version -m` for `arm64` and `x86_64`)
+locally and after extracting the CLI from the finished `.pkg`, along with the
+universal architectures of the app and `ProxyExtension` binaries.
 
 ## Optional GitLab pipeline
 

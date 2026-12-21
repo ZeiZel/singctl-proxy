@@ -48,6 +48,8 @@ build_once() {
     DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" \
     OTHER_CODE_SIGN_FLAGS="--timestamp" \
     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
+    ONLY_ACTIVE_ARCH=NO \
+    ARCHS="arm64 x86_64" \
     build
 }
 
@@ -63,7 +65,16 @@ if ! build_once; then
 fi
 
 APP="$DERIVED/Build/Products/$CONFIGURATION/Singctl.app"
-echo "==> built: $APP (embeds ProxyExtension.systemextension)"
+APP_BIN="$APP/Contents/MacOS/Singctl"
+EXT_BIN="$APP/Contents/Library/SystemExtensions/ProxyExtension.systemextension/Contents/MacOS/ProxyExtension"
+for bin in "$APP_BIN" "$EXT_BIN"; do
+  arches="$(lipo -archs "$bin" 2>/dev/null || true)"
+  if [[ ! -f "$bin" || " $arches " != *" arm64 "* || " $arches " != *" x86_64 "* ]]; then
+    echo "built binary is not universal (arm64 + x86_64): $bin (archs: ${arches:-missing})" >&2
+    exit 1
+  fi
+done
+echo "==> built universal app + extension: $APP"
 
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
   if [[ ! -d "$APP" ]]; then

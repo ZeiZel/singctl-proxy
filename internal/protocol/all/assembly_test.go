@@ -442,6 +442,9 @@ func TestGenerateProxy_GRPC_EmitsServiceName(t *testing.T) {
 	if out.Transport.ServiceName != "grpc-svc" {
 		t.Errorf("service name = %q, want grpc-svc", out.Transport.ServiceName)
 	}
+	if out.Transport.MaxTransports != 2 {
+		t.Errorf("default grpc max_transports = %d, want bounded adaptive 2", out.Transport.MaxTransports)
+	}
 }
 
 func TestGenerateProxy_HTTP_EmitsHostArray(t *testing.T) {

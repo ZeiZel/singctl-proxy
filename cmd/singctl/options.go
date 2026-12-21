@@ -134,13 +134,14 @@ func (m *keysModule) subscriptions() []string {
 
 // proxyModule: -p/--proxy, --vpn, --port, --headless, -l/--logs (feature: mode).
 type proxyModule struct {
-	proxy    bool
-	vpn      bool
-	headless bool
-	logs     bool
-	verbose  bool
-	daemon   bool
-	port     int
+	proxy         bool
+	vpn           bool
+	headless      bool
+	logs          bool
+	verbose       bool
+	daemon        bool
+	port          int
+	vpnFailClosed bool
 }
 
 func (m *proxyModule) Descriptor() feature.Descriptor { return runtime.FeatureDescriptor() }
@@ -154,6 +155,9 @@ func (m *proxyModule) Bind(fs *flag.FlagSet) {
 	fs.BoolVar(&m.logs, "logs", false, "stream sing-box logs to stdout")
 	fs.BoolVar(&m.verbose, "verbose", false, "verbose sing-box logging (level=info; default is quiet warn)")
 	fs.BoolVar(&m.daemon, "daemon", false, "run detached in the background and exit (manage with --status/--stop)")
+	if runtime.FailClosedSupported {
+		fs.BoolVar(&m.vpnFailClosed, "vpn-fail-closed", false, "opt in (macOS): on unexpected VPN loss start a best-effort blocking TUN instead of proxy fallback; only packets reaching it are rejected (no all-traffic/DNS guarantee, no protection if singctl stops)")
+	}
 }
 func (m *proxyModule) applyEnv(getenv func(string) string) error {
 	if m.port == 0 {
@@ -170,6 +174,9 @@ func (m *proxyModule) applyEnv(getenv func(string) string) error {
 func (m *proxyModule) validate() error {
 	if m.vpn && m.proxy {
 		return fmt.Errorf("--vpn and --proxy are mutually exclusive")
+	}
+	if m.vpnFailClosed && !runtime.FailClosedSupported {
+		return fmt.Errorf("--vpn-fail-closed is supported only on macOS")
 	}
 	// port+1 is the http listener, so 65534 is the highest usable socks port.
 	if m.port != 0 && (m.port < 1 || m.port > 65534) {
@@ -223,7 +230,7 @@ type procModule struct {
 
 func (m *procModule) Descriptor() feature.Descriptor { return procproxy.FeatureDescriptor() }
 func (m *procModule) Bind(fs *flag.FlagSet) {
-	fs.Var(&m.routePIDRaw, "route-pid", "PID to route through the proxy (Linux; repeatable)")
+	fs.Var(&m.routePIDRaw, "route-pid", "PID to route through the proxy (macOS system extension; repeatable)")
 	fs.Var(&m.restartPIDRaw, "restart-pid", "PID to restart in proxy mode (repeatable)")
 	fs.BoolVar(&m.launch, "launch", false, "run the trailing command through the proxy (use: --launch -- cmd args)")
 }

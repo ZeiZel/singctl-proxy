@@ -54,6 +54,40 @@ func (s *Store) SaveAutostartMode(mode string) error {
 	return nil
 }
 
+// SaveVPNFailClosed persists the opt-in fail-closed preference.
+func (s *Store) SaveVPNFailClosed(enabled bool) error {
+	if err := s.fs.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	value := "0"
+	if enabled {
+		value = "1"
+	}
+	if err := s.fs.WriteFile(s.vpnFailClosedPath(), []byte(value), 0o600); err != nil {
+		return err
+	}
+	_ = s.fs.Chown(s.dir, s.uid, s.gid)
+	_ = s.fs.Chown(s.vpnFailClosedPath(), s.uid, s.gid)
+	return nil
+}
+
+// LoadVPNFailClosed returns the persisted opt-in fail-closed preference,
+// defaulting to false for fresh installs and upgrades (opt-in only).
+func (s *Store) LoadVPNFailClosed() (bool, error) {
+	data, err := s.fs.ReadFile(s.vpnFailClosedPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.TrimSpace(string(data)) == "1", nil
+}
+
+func (s *Store) vpnFailClosedPath() string {
+	return filepath.Join(s.dir, "vpn-fail-closed")
+}
+
 // LoadAutostartMode returns the persisted autostart mode, or "off" if none has
 // ever been saved (a fresh install, or one from before F2).
 func (s *Store) LoadAutostartMode() (string, error) {

@@ -77,24 +77,27 @@ type Executor struct {
 	// Separate from mu (which guards mgr/links) so the control socket, monitor
 	// and UI can read/write config concurrently without racing or deadlocking
 	// against LoadLink. Never hold cfgMu and mu at the same time.
-	cfgMu          sync.Mutex
-	save           func(string) error
-	introSeen      func() error
-	autostartMode  string             // "" behaves as "off" — see AutostartMode
-	saveAutostart  func(string) error // persistence hook for SetAutostartMode (F2 item 2)
-	saveSysproxy   func([]byte) error // persistence hook for SysProxySet/-Import (F1b item 1)
-	logPath        string
-	logLevel       string // sing-box log level ("" → builder default "warn")
-	logFile        *os.File
-	logWriter      *bufio.Writer
-	logFlushCancel context.CancelFunc
-	ports          singbox.Ports
-	clashAddr      string
-	clashSecret    string
-	urltest        singbox.URLTestParams
-	router         procproxy.Router
-	routerBuilt    bool
-	launchUser     *procproxy.LaunchUser // real user to drop launched children to (sudo)
+	cfgMu             sync.Mutex
+	save              func(string) error
+	introSeen         func() error
+	autostartMode     string             // "" behaves as "off" — see AutostartMode
+	saveAutostart     func(string) error // persistence hook for SetAutostartMode (F2 item 2)
+	saveSysproxy      func([]byte) error // persistence hook for SysProxySet/-Import (F1b item 1)
+	logPath           string
+	logLevel          string // sing-box log level ("" → builder default "warn")
+	logFile           *os.File
+	logWriter         *bufio.Writer
+	logFlushCancel    context.CancelFunc
+	ports             singbox.Ports
+	clashAddr         string
+	clashSecret       string
+	urltest           singbox.URLTestParams
+	vpnFailClosed     bool
+	vpnSaveMu         sync.Mutex // serializes SetVPNFailClosed persistence/commit
+	saveVPNFailClosed func(bool) error
+	router            procproxy.Router
+	routerBuilt       bool
+	launchUser        *procproxy.LaunchUser // real user to drop launched children to (sudo)
 
 	// ctrl is the Executor's OWN netext.Controller, pinned to the proxy's
 	// configured local SOCKS port exactly like the router's (see controller()).
@@ -125,10 +128,13 @@ type Executor struct {
 	// Cisco/physical-iface snapshot and the current coexistence mode. It is read
 	// by the control STATUS handler and the monitor's boundFn, and written from
 	// the (single) monitor apply/display path. Independent of mu/cfgMu.
-	coexistMu sync.Mutex
-	coexist   coexistState
-	lastCisco bool
-	lastPhys  string
+	coexistMu    sync.Mutex
+	coexist      coexistState
+	lastCisco    bool
+	lastPhys     string
+	lastWarning  string
+	lastObserved types.NetState
+	haveObserved bool
 
 	// netDiag* holds the last net snapshot we logged a transition for, so
 	// PushDisplay (called every poll) only logs when something actually changes.
@@ -318,6 +324,72 @@ func (e *Executor) SetAutostartSaver(fn func(string) error) {
 	e.saveAutostart = fn
 }
 
+// SetVPNFailClosedSaver registers the persistence hook for the opt-in
+// fail-closed VPN preference.
+func (e *Executor) SetVPNFailClosedSaver(fn func(bool) error) {
+	e.cfgMu.Lock()
+	defer e.cfgMu.Unlock()
+	e.saveVPNFailClosed = fn
+}
+
+// VPNFailClosed reports whether emergency fail-closed blocking is enabled for
+// unexpected VPN tunnel loss (default false for existing installs).
+func (e *Executor) VPNFailClosed() bool {
+	e.cfgMu.Lock()
+	defer e.cfgMu.Unlock()
+	return e.vpnFailClosed
+}
+
+// SetVPNFailClosed persists and records the opt-in fail-closed preference.
+// Persistence happens BEFORE the live value changes: a save error is returned
+// to the caller and leaves the previous in-memory value untouched. Repeating
+// the current value is a no-op and does not rewrite the file. On platforms
+// where the blocking TUN is unsupported, enabling returns an explicit error.
+func (e *Executor) SetVPNFailClosed(enabled bool) error {
+	if !runtime.FailClosedSupported {
+		if enabled {
+			return errors.New("VPN fail-closed protection is supported only on macOS")
+		}
+		return nil
+	}
+	e.vpnSaveMu.Lock()
+	defer e.vpnSaveMu.Unlock()
+	e.cfgMu.Lock()
+	current := e.vpnFailClosed
+	save := e.saveVPNFailClosed
+	e.cfgMu.Unlock()
+	if current == enabled {
+		return nil
+	}
+	if save != nil {
+		if err := save(enabled); err != nil {
+			return fmt.Errorf("persist VPN fail-closed preference: %w", err)
+		}
+	}
+	e.cfgMu.Lock()
+	e.vpnFailClosed = enabled
+	e.cfgMu.Unlock()
+	return nil
+}
+
+// Warning returns the current runtime safety warning (unexpected VPN loss /
+// fail-closed protection failure), or "".
+func (e *Executor) Warning() string {
+	if m := e.manager(); m != nil {
+		return m.Warning()
+	}
+	return ""
+}
+
+// ProtectionActive reports whether the emergency fail-closed blocking TUN is
+// active.
+func (e *Executor) ProtectionActive() bool {
+	if m := e.manager(); m != nil {
+		return m.ProtectionActive()
+	}
+	return false
+}
+
 // AutostartMode returns the persisted autostart mode ("off" by default — F2
 // item 2: a fresh install, or one from before F2, must come up idle rather
 // than re-deriving an old --vpn flag).
@@ -431,6 +503,15 @@ func (e *Executor) LoadLink(ctx context.Context, raw string) error {
 func (e *Executor) applyEffective(ctx context.Context) error {
 	effective := e.effectiveLinks()
 	if len(effective) == 0 {
+		// Automatic subscription refresh/removal or key deletion must not
+		// silently tear down an active emergency blocker or an in-progress
+		// teardown. Explicit Stop (and proxy/VPN retry) remain available.
+		if old := e.manager(); old != nil {
+			switch st := old.State(); st {
+			case runtime.StateStopping, runtime.StateProtecting, runtime.StateVPNLost:
+				return fmt.Errorf("cannot clear configuration while VPN is %s — retry VPN or switch Off first", st)
+			}
+		}
 		return e.clearLinks(ctx)
 	}
 	profiles, err := e.registry.ParseAll(effective)
@@ -440,6 +521,10 @@ func (e *Executor) applyEffective(ctx context.Context) error {
 	e.proxyMu.Lock()
 	defer e.proxyMu.Unlock()
 	if old := e.manager(); old != nil {
+		switch st := old.State(); st {
+		case runtime.StateStopping, runtime.StateProtecting, runtime.StateVPNLost:
+			return fmt.Errorf("cannot reload configuration while VPN is %s — retry VPN or switch Off first", st)
+		}
 		if err := e.sysProxyMgr().Suspend(); err != nil {
 			return err
 		}
@@ -610,6 +695,13 @@ func (b firewallConfigBuilder) ForwarderConfig() ([]byte, error) {
 	return singbox.MarshalIndented(cfg)
 }
 
+// BlockingConfig backs the opt-in fail-closed emergency blocking TUN.
+func (b firewallConfigBuilder) BlockingConfig() ([]byte, error) {
+	cfg := singbox.GenerateBlockingConfig()
+	b.applyLog(&cfg)
+	return singbox.MarshalIndented(cfg)
+}
+
 // applyLog mirrors runtime.ProfileConfigBuilder.applyLog exactly (see this
 // type's doc comment for why it is duplicated rather than shared).
 func (b firewallConfigBuilder) applyLog(cfg *singbox.Config) {
@@ -635,7 +727,9 @@ func (b firewallConfigBuilder) applyLog(cfg *singbox.Config) {
 // no_mode/api_disabled/api_unreachable/idle/active so this and whatever
 // drives the Dashboard's "Enable the Clash API" hint can never disagree.
 func (e *Executor) Connections(ctx context.Context) clashapi.Payload {
-	running := e.StateLabel() != "off"
+	// Only proxy/VPN states own live Clash API listeners. Never probe a lost,
+	// protecting, stopping, or stopped manager whose proxy is already closed.
+	running := e.proxyRunning()
 	e.cfgMu.Lock()
 	addr, secret := e.clashAddr, e.clashSecret
 	e.cfgMu.Unlock()
@@ -761,11 +855,28 @@ func (e *Executor) FirewallRemove(ctx context.Context, id string) error {
 	return e.applyPreservingMode(ctx)
 }
 
-// EnableProxy starts (or switches to) proxy-only mode.
+// EnableProxy starts (or switches to) proxy-only mode. From a fail-closed
+// protecting/lost state this is an explicit user mode choice: the emergency
+// blocker is cleaned up first, then normal proxy mode starts. If that retry
+// fails after a protective state, no orphan proxy is left running and an
+// actionable unprotected warning is published.
 func (e *Executor) EnableProxy(ctx context.Context) error {
 	mgr := e.manager()
 	if mgr == nil {
 		return errNoProxy
+	}
+	st := mgr.State()
+	wasProtective := st == runtime.StateProtecting || st == runtime.StateVPNLost
+	switch st {
+	case runtime.StateStopping:
+		return fmt.Errorf("cannot switch mode while stopping")
+	case runtime.StateProtecting, runtime.StateVPNLost:
+		if err := mgr.Shutdown(ctx); err != nil {
+			msg := "Proxy retry cleanup failed: " + err.Error() + " — traffic is NOT protected. Retry or switch Off."
+			mgr.MarkUnprotected(msg)
+			e.standDownDeadListeners()
+			return err
+		}
 	}
 	if mgr.State() == runtime.StateVPN {
 		if err := mgr.StopForwarder(ctx); err != nil { // VPN -> proxy
@@ -774,12 +885,21 @@ func (e *Executor) EnableProxy(ctx context.Context) error {
 		return e.proxyStarted()
 	}
 	if err := mgr.StartProxy(ctx); err != nil { // off/suspended -> proxy (idempotent)
+		if wasProtective {
+			_ = mgr.Shutdown(ctx)
+			mgr.MarkUnprotected("Proxy retry failed: " + err.Error() + " — traffic is NOT protected. Retry or switch Off.")
+			e.standDownDeadListeners()
+		}
 		return err
 	}
 	return e.proxyStarted()
 }
 
 // EnableVPN starts VPN mode (proxy + forwarder), ensuring the proxy is up first.
+// From StateProtecting/StateVPNLost it is also the deliberate recovery/retry
+// path: clean up the old emergency blocker/proxy, then build a fresh VPN. If
+// that retry fails after a protective state, any partial proxy is torn down
+// (never left unmanaged) and an actionable unprotected warning is published.
 func (e *Executor) EnableVPN(ctx context.Context) error {
 	e.coexistMu.Lock()
 	ciscoActive := e.lastCisco
@@ -791,10 +911,33 @@ func (e *Executor) EnableVPN(ctx context.Context) error {
 	if mgr == nil {
 		return errNoProxy
 	}
+	st := mgr.State()
+	wasProtective := st == runtime.StateProtecting || st == runtime.StateVPNLost
+	switch st {
+	case runtime.StateStopping:
+		return fmt.Errorf("cannot switch mode while stopping")
+	case runtime.StateProtecting, runtime.StateVPNLost:
+		if err := mgr.Shutdown(ctx); err != nil {
+			msg := "VPN retry cleanup failed: " + err.Error() + " — traffic is NOT protected. Retry VPN or switch Off."
+			mgr.MarkUnprotected(msg)
+			e.standDownDeadListeners()
+			return err
+		}
+	}
 	if err := mgr.StartProxy(ctx); err != nil {
+		if wasProtective {
+			_ = mgr.Shutdown(ctx)
+			mgr.MarkUnprotected("VPN retry failed: " + err.Error() + " — traffic is NOT protected. Retry VPN or switch Off.")
+			e.standDownDeadListeners()
+		}
 		return err
 	}
 	if err := mgr.StartForwarder(ctx); err != nil {
+		if wasProtective {
+			_ = mgr.Shutdown(ctx) // close the proxy that StartForwarder rolled back to
+			mgr.MarkUnprotected("VPN retry failed: " + err.Error() + " — traffic is NOT protected. Retry VPN or switch Off.")
+			e.standDownDeadListeners()
+		}
 		return err
 	}
 	return e.proxyStarted()
@@ -1046,9 +1189,24 @@ func (e *Executor) Loop(ctx context.Context, in <-chan monitor.Event) {
 	}
 }
 
-// Apply enacts a policy decision on the manager and notifies the UI.
+// Apply enacts a policy decision on the manager and notifies the UI. Events
+// older than the latest passive observation are ignored for actions/display
+// (stale queued samples must not double-count or overwrite newer state).
 func (e *Executor) Apply(ctx context.Context, ev monitor.Event) {
+	if latest, stale := e.staleEvent(ev.NetState); stale {
+		mgr := e.manager()
+		e.updateCoexist(ctx, mgr, latest)
+		e.pushDisplay(ctx, latest)
+		return
+	}
 	mgr := e.manager()
+	if mgr != nil && mgr.State() == runtime.StateStopping {
+		// Teardown in progress: observations must not reactivate or race
+		// monitor/watchdog actions. Still publish display state.
+		e.updateCoexist(ctx, mgr, ev.NetState)
+		e.pushDisplay(ctx, ev.NetState)
+		return
+	}
 	var stop, refresh, bindPhys, unbind bool
 	for _, a := range ev.Decision.Actions {
 		switch a {
@@ -1063,6 +1221,18 @@ func (e *Executor) Apply(ctx context.Context, ev monitor.Event) {
 		}
 	}
 	ns := ev.NetState
+	prevState := runtime.StateStopped
+	if mgr != nil {
+		prevState = mgr.State()
+	}
+	if mgr != nil && ns.CiscoActive {
+		// Cisco always wins: stop our own forwarder and any fail-closed
+		// emergency blocker when the corporate tunnel appears. Never override
+		// Cisco's routes.
+		if prevState == runtime.StateProtecting || prevState == runtime.StateVPNLost {
+			stop = true
+		}
+	}
 	if stop || bindPhys || unbind || refresh {
 		e.diag("decision: stop=%v bind=%v unbind=%v refresh=%v | cisco=%v ownsDefault=%v defRoute=%q phys=%q mode=%s",
 			stop, bindPhys, unbind, refresh, ns.CiscoActive, ns.CiscoOwnsDefault, ns.DefaultRouteIface, ns.PhysicalIface, e.StateLabel())
@@ -1072,10 +1242,17 @@ func (e *Executor) Apply(ctx context.Context, ev monitor.Event) {
 			// Release our TUN and its physical bind, but keep the loopback proxy
 			// available: browsers still reference it through the system PAC.
 			// An unbound proxy uses the OS/Cisco routes and installs no routes.
+			wasProtective := prevState == runtime.StateProtecting || prevState == runtime.StateVPNLost
 			if err := mgr.StopForwarder(ctx); err != nil {
 				e.diag("stop-forwarder-for-cisco FAILED: %v", err)
 			} else {
 				e.diag("released our VPN; proxy is using the system routes alongside Cisco")
+				if wasProtective {
+					if ns.CiscoActive {
+						mgr.SetWarning("Cisco is active — emergency blocking TUN stopped; traffic is NOT protected by singctl. Retry VPN or switch Off.")
+					}
+					e.standDownDeadListeners()
+				}
 			}
 		}
 		if bindPhys {
@@ -1116,16 +1293,158 @@ func (e *Executor) Apply(ctx context.Context, ev monitor.Event) {
 		}
 	}
 	e.updateCoexist(ctx, mgr, ev.NetState)
-	e.PushDisplay(ctx, ev.NetState)
+	e.pushDisplay(ctx, ev.NetState)
 }
 
-// PushDisplay sends the live Cisco/interface status to the UI (used as the
-// monitor's per-poll callback). It also records the snapshot + derived
-// coexistence state for the control STATUS handler.
+// OnPassiveObservation is the single entry point for a successful passive
+// monitor poll (alias of PushDisplay, which keeps its historical name as the
+// monitor OnPoll callback). It records the latest sample, consumes it once for
+// loss / emergency-blocker / Cisco yield observation, then publishes display
+// state. Apply uses pushDisplay (display-only), so one poll can never observe
+// twice and queued stale events cannot overwrite newer state.
+func (e *Executor) OnPassiveObservation(ctx context.Context, ns types.NetState) {
+	e.PushDisplay(ctx, ns)
+}
+
+// PushDisplay is the passive monitor OnPoll hook: it observes the sample once
+// (latest-sample tracking, forwarder/blocker loss, Cisco yield) and then
+// publishes display state. Apply/display-only paths call pushDisplay instead.
 func (e *Executor) PushDisplay(ctx context.Context, ns types.NetState) {
+	e.recordObservation(ns)
+	e.handlePassiveObservation(ctx, ns)
+	e.pushDisplay(ctx, ns)
+}
+
+func (e *Executor) recordObservation(ns types.NetState) {
+	ns.Tunnels = append([]types.TunnelIface(nil), ns.Tunnels...)
+	e.coexistMu.Lock()
+	e.lastObserved = ns
+	e.haveObserved = true
+	e.coexistMu.Unlock()
+}
+
+func sameTunnels(a, b []types.TunnelIface) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameNetState(a, b types.NetState) bool {
+	return a.CiscoActive == b.CiscoActive &&
+		a.CiscoOwnsDefault == b.CiscoOwnsDefault &&
+		a.PhysicalIface == b.PhysicalIface &&
+		a.DefaultRouteIface == b.DefaultRouteIface &&
+		sameTunnels(a.Tunnels, b.Tunnels)
+}
+
+// staleEvent reports whether a queued monitor event predates a newer passive
+// observation (different network-state fields), returning the newest sample.
+func (e *Executor) staleEvent(evNS types.NetState) (types.NetState, bool) {
+	e.coexistMu.Lock()
+	defer e.coexistMu.Unlock()
+	if !e.haveObserved {
+		return types.NetState{}, false
+	}
+	if sameNetState(e.lastObserved, evNS) {
+		return e.lastObserved, false
+	}
+	return e.lastObserved, true
+}
+
+// handlePassiveObservation consumes one actual successful passive observation.
+// It is only called from PushDisplay/OnPassiveObservation (monitor OnPoll),
+// never from Apply / a queued event.
+func (e *Executor) handlePassiveObservation(ctx context.Context, ns types.NetState) {
+	mgr := e.manager()
+	if mgr == nil {
+		return
+	}
+	if mgr.State() == runtime.StateStopping {
+		return
+	}
+	if ns.CiscoActive && mgr.State() == runtime.StateProtecting {
+		// Actual Cisco observations must always yield the blocker directly:
+		// policy may emit no actionable event (e.g. after the observation has
+		// already moved state to stopped/yield, or pin the mode to off). Do not
+		// wait for Apply/StopForwarder to do this.
+		if err := mgr.StopForwarder(ctx); err != nil {
+			e.diag("yield blocking TUN for Cisco FAILED: %v", err)
+		} else {
+			mgr.SetWarning("Cisco is active — emergency blocking TUN stopped; traffic is NOT protected by singctl. Retry VPN or switch Off.")
+		}
+		e.standDownDeadListeners()
+		return
+	}
+	if ns.CiscoActive {
+		// Policy handles Cisco during normal VPN/proxy modes after debounce;
+		// do not count a foreign/Cisco tunnel as our loss.
+		return
+	}
+	present := ownTunnelPresent(ns)
+	if err := mgr.ObserveOwnTunnel(ctx, present, e.VPNFailClosed()); err != nil {
+		e.diag("vpn loss handling: %v", err)
+	}
+	switch mgr.State() {
+	case runtime.StateProtecting, runtime.StateVPNLost:
+		// Once the ordinary proxy is gone and a blocker is active or
+		// protection failed/was lost, release the system PAC/PAC listener so
+		// macOS is not pointed at dead loopback ports, and stop background
+		// pollers/watchdog. The desired sysproxy config is preserved so an
+		// explicit retry can Resume it.
+		e.standDownDeadListeners()
+	}
+}
+
+func ownTunnelPresent(ns types.NetState) bool {
+	for _, t := range ns.Tunnels {
+		// Only tunnels explicitly classified as ours count; foreign utun/ppp/
+		// ipsec interfaces (including Cisco) are never treated as our TUN.
+		if t.IsOurs {
+			return true
+		}
+	}
+	return false
+}
+
+// standDownDeadListeners stops background Clash polling/watchdog work and
+// suspends the macOS system proxy (preserving its desired configuration) when
+// our proxy listeners are gone after loss/Cisco yield. It rechecks the live
+// manager state under proxyMu so a concurrent explicit retry/Stop that has
+// already restored an active proxy is not torn down.
+func (e *Executor) standDownDeadListeners() {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+	mgr := e.manager()
+	if mgr == nil {
+		return
+	}
+	switch mgr.State() {
+	case runtime.StateProtecting, runtime.StateVPNLost, runtime.StateStopped:
+	default:
+		return
+	}
+	if err := e.sysProxyMgr().Suspend(); err != nil {
+		e.diag("suspend system proxy after listener loss FAILED: %v", err)
+	}
+	e.stopPoller()
+	e.stopWatchdog()
+}
+
+// pushDisplay publishes the live Cisco/interface status to the UI without
+// observing the sample (display-only; used by Apply's queued events).
+func (e *Executor) pushDisplay(ctx context.Context, ns types.NetState) {
 	bypass := e.coexistFor(e.manager(), ns) == coexistBypass
+	warn := e.Warning()
 	e.coexistMu.Lock()
 	e.lastCisco, e.lastPhys = ns.CiscoActive, ns.PhysicalIface
+	prevWarning := e.lastWarning
+	e.lastWarning = warn
 	changed := !e.netDiagInit || e.netDiagCd != ns.CiscoActive || e.netDiagOwns != ns.CiscoOwnsDefault ||
 		e.netDiagPhys != ns.PhysicalIface || e.netDiagDef != ns.DefaultRouteIface
 	if changed {
@@ -1134,6 +1453,9 @@ func (e *Executor) PushDisplay(ctx context.Context, ns types.NetState) {
 		e.netDiagPhys, e.netDiagDef = ns.PhysicalIface, ns.DefaultRouteIface
 	}
 	e.coexistMu.Unlock()
+	if warn != "" && warn != prevWarning {
+		e.push(ctx, notify.StatusMsg{Mode: e.runMode(), Note: warn})
+	}
 	if changed {
 		tunnel := "none"
 		if ns.CiscoActive && ns.CiscoOwnsDefault {
@@ -1166,10 +1488,15 @@ func (e *Executor) CoexistStatus() (ciscoActive, bypass bool, physIface string) 
 }
 
 // Mode maps the manager state to the policy mode (the monitor's modeFn).
+// Protecting is treated like VPN for policy purposes so a Cisco observation
+// can produce the normal fail-closed/stop event even before the passive
+// observation handler yields directly; the healthy protection path does not
+// depend on that event, because actual Cisco observations also yield in
+// handlePassiveObservation.
 func (e *Executor) Mode() policy.Mode {
 	if m := e.manager(); m != nil {
 		switch m.State() {
-		case runtime.StateVPN:
+		case runtime.StateVPN, runtime.StateProtecting:
 			return policy.ModeVPN
 		case runtime.StateProxyOnly, runtime.StateSuspended:
 			return policy.ModeProxy
@@ -1192,6 +1519,12 @@ func (e *Executor) StateLabel() string {
 		return "proxy"
 	case runtime.StateSuspended:
 		return "suspended"
+	case runtime.StateStopping:
+		return "stopping"
+	case runtime.StateProtecting:
+		return "protecting"
+	case runtime.StateVPNLost:
+		return "vpn-lost"
 	default:
 		return "off"
 	}
@@ -1208,6 +1541,12 @@ func (e *Executor) runMode() notify.RunMode {
 		return notify.RunVPN
 	case runtime.StateProxyOnly:
 		return notify.RunProxy
+	case runtime.StateStopping:
+		return notify.RunStopping
+	case runtime.StateProtecting:
+		return notify.RunProtecting
+	case runtime.StateVPNLost:
+		return notify.RunVPNLost
 	default:
 		return notify.RunOff
 	}
@@ -1424,7 +1763,8 @@ func (e *Executor) SysProxyReclaimPort() error {
 }
 
 // RoutePID routes an already-running process's traffic through the proxy. The
-// platform router decides how (Linux cgroup; macOS system extension by bundle).
+// platform router decides how (macOS system extension by bundle; the fallback
+// restarts with proxy env).
 func (e *Executor) RoutePID(ctx context.Context, pid int) error {
 	if !e.proxyRunning() {
 		return errProxyNotRunning
@@ -1441,7 +1781,7 @@ func (e *Executor) LaunchProxied(ctx context.Context, argv []string) (int, error
 }
 
 // RestartProxied terminates a running PID and relaunches it through the proxy
-// (Linux); on macOS the extension captures the running app, so it just registers.
+// in the fallback; on macOS the extension captures the running app, so it just registers.
 func (e *Executor) RestartProxied(ctx context.Context, pid int) (int, error) {
 	if !e.proxyRunning() {
 		return 0, errProxyNotRunning
@@ -1449,7 +1789,7 @@ func (e *Executor) RestartProxied(ctx context.Context, pid int) (int, error) {
 	return e.procRouter().RestartPID(ctx, pid)
 }
 
-// UnroutePID stops routing a PID (Linux: clean cgroup detach; macOS: stop capture).
+// UnroutePID stops routing a PID (macOS: stop capture; fallback: terminate).
 func (e *Executor) UnroutePID(ctx context.Context, pid int) error {
 	return e.procRouter().Unroute(ctx, pid)
 }
@@ -2038,9 +2378,14 @@ func (e *Executor) SelectProxy(ctx context.Context, tag string) error {
 func (e *Executor) CurrentSettings() notify.Settings {
 	e.cfgMu.Lock()
 	mode := e.autostartMode
+	failClosed := e.vpnFailClosed
 	defer e.cfgMu.Unlock()
 	if mode == "" {
 		mode = "off"
+	}
+	var failClosedSetting *bool
+	if runtime.FailClosedSupported {
+		failClosedSetting = &failClosed
 	}
 	return notify.Settings{
 		SocksPort:        e.ports.Socks,
@@ -2051,6 +2396,7 @@ func (e *Executor) CurrentSettings() notify.Settings {
 		URLTestTolerance: e.urltest.Tolerance,
 		SaveProfile:      e.save != nil,
 		AutostartMode:    mode,
+		VPNFailClosed:    failClosedSetting,
 	}
 }
 
@@ -2075,13 +2421,24 @@ func (e *Executor) ApplySettings(ctx context.Context, s notify.Settings) error {
 			return err
 		}
 	}
+	if s.VPNFailClosed != nil { // nil = older client: leave the opt-in unchanged
+		if err := e.SetVPNFailClosed(*s.VPNFailClosed); err != nil {
+			return err
+		}
+	}
 	e.resetRouter() // new port → fresh per-process router
 
+	prev := e.StateLabel()
+	if prev == "stopping" || prev == "protecting" || prev == "vpn-lost" {
+		// Never tear down or restart an in-progress teardown/emergency
+		// fail-closed blocker just because a setting changed; the new tunables
+		// take effect on the next explicit retry/mode change.
+		return nil
+	}
 	links := e.CurrentLinks()
 	if len(links) == 0 {
 		return nil
 	}
-	prev := e.StateLabel()
 	if err := e.LoadLink(ctx, strings.Join(links, "\n")); err != nil {
 		return err
 	}
@@ -2121,6 +2478,7 @@ func (e *Executor) Daemonize(_ context.Context) error {
 		URLTestURL:       e.urltest.URL,
 		URLTestInterval:  e.urltest.Interval,
 		URLTestTolerance: e.urltest.Tolerance,
+		VPNFailClosed:    runtime.FailClosedSupported && e.vpnFailClosed,
 		LogPath:          e.logPath,
 	}
 	e.cfgMu.Unlock()

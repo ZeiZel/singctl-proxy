@@ -18,7 +18,9 @@
 #                                    --deep would blow away the nested
 #                                    extension's signature and its NE /
 #                                    system-extension entitlements).
-#   bin/singctl                     (make build)       — override with CLI_BIN
+#   bin/singctl-universal           (make build-macos + lipo) — override with CLI_BIN
+#                                    Must be universal (arm64 + x86_64); the app and
+#                                    embedded ProxyExtension are verified universal too.
 #
 # Signing / notarization are applied only when the matching env vars are set, so
 # CI can build UNSIGNED artifacts for PRs and fully signed ones on release:
@@ -35,13 +37,33 @@ VERSION="${PKG_VERSION:-$(git -C "$REPO_ROOT" describe --tags --always 2>/dev/nu
 VERSION="${VERSION#v}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 APP_PATH="${APP_PATH:-$REPO_ROOT/macos/Singctl/build/Build/Products/Release/Singctl.app}"
-CLI_BIN="${CLI_BIN:-$REPO_ROOT/bin/singctl}"
+CLI_BIN="${CLI_BIN:-$REPO_ROOT/bin/singctl-universal}"
 CLI_ENTITLEMENTS="$REPO_ROOT/packaging/macos/singctl-cli.entitlements"
 PKG_ID="com.singctl.proxy"
 
 die() { echo "error: $*" >&2; exit 1; }
 [ -d "$APP_PATH" ] || die "app bundle not found: $APP_PATH (run 'make app-macos')"
-[ -x "$CLI_BIN" ] || die "CLI binary not found: $CLI_BIN (run 'make build')"
+[ -x "$CLI_BIN" ] || die "CLI binary not found: $CLI_BIN (run 'make build-macos' + lipo to bin/singctl-universal, or 'make release-macos')"
+
+# Immediately fail if CLI, app or extension is not a universal arm64 + x86_64
+# Mach-O, before any staging/signing/packaging step can hide the mistake.
+APP_EXEC="$APP_PATH/Contents/MacOS/Singctl"
+EXT_EXEC="$APP_PATH/Contents/Library/SystemExtensions/ProxyExtension.systemextension/Contents/MacOS/ProxyExtension"
+[ -f "$APP_EXEC" ] || die "app executable not found: $APP_EXEC"
+[ -f "$EXT_EXEC" ] || die "embedded ProxyExtension executable not found: $EXT_EXEC"
+command -v lipo >/dev/null 2>&1 || die "lipo not found (install Xcode command line tools)"
+is_universal() {
+	[ -f "$1" ] || return 1
+	local arches
+	arches="$(lipo -archs "$1" 2>/dev/null || true)"
+	[[ " $arches " == *" arm64 "* && " $arches " == *" x86_64 "* ]]
+}
+is_universal "$CLI_BIN" \
+	|| die "CLI must be a universal Mach-O (arm64 + x86_64): $CLI_BIN"
+is_universal "$APP_EXEC" \
+	|| die "Singctl.app executable must be universal (arm64 + x86_64): $APP_EXEC"
+is_universal "$EXT_EXEC" \
+	|| die "ProxyExtension executable must be universal (arm64 + x86_64): $EXT_EXEC"
 mkdir -p "$OUT_DIR"
 
 # 1) Verify the .app signature. It ships Developer ID signed already (built by

@@ -109,7 +109,7 @@ func startXray(t *testing.T, bin string, port int, useTLS bool) {
     "settings": {"clients": [{"id": %q}], "decryption": "none"},
     %s
   }],
-  "outbounds": [{"protocol": "freedom"}]
+  "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
 }`, port, e2eUUID, stream)
 
 	path := filepath.Join(dir, "xray.json")
@@ -290,7 +290,7 @@ func TestXHTTP_EndToEndReality(t *testing.T) {
       "xhttpSettings": {"path": "/xh", "mode": "auto"}
     }
   }],
-  "outbounds": [{"protocol": "freedom"}]
+  "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}]
 }`, xrayPort, e2eUUID, destPort, realityPrivateKey)
 
 	path := filepath.Join(dir, "xray.json")

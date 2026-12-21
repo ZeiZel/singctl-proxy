@@ -8,6 +8,7 @@ struct SettingsDraftChecks {
                                 urlTestTolerance: 50, saveProfile: false, autostartMode: nil)
         let normalized = SettingsDraft.normalized(baseline)
         precondition(normalized.autostartMode == "off")
+        precondition(normalized.vpnFailClosed == false)
         precondition(!SettingsDraft.isDirty(draft: normalized, applied: baseline))
         precondition(SettingsDraft.validPort("1") && SettingsDraft.validPort("65535"))
         precondition(!SettingsDraft.validPort("0") && !SettingsDraft.validPort("65536") && !SettingsDraft.validPort("nope"))
@@ -20,6 +21,8 @@ struct SettingsDraftChecks {
         precondition(SettingsDraft.isDirty(draft: changed, applied: normalized))
         changed = normalized
         precondition(!SettingsDraft.isDirty(draft: changed, applied: normalized))
+        changed.vpnFailClosed = true
+        precondition(SettingsDraft.isDirty(draft: changed, applied: normalized))
         print("SettingsDraft checks passed")
     }
 }

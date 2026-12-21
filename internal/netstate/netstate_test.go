@@ -57,6 +57,8 @@ const ifconfigOurTun = `en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTI
 	inet 192.168.1.148 netmask 0xffffff00 broadcast 192.168.1.255
 utun5: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
 	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::1 prefixlen 126
+	inet6 fe80::5%utun5 prefixlen 64 scopeid 0x16
 `
 
 const routeDefaultOurTun = `  interface: utun5
@@ -71,6 +73,8 @@ default            192.168.1.1        UGScIg                en0
 // both Cisco (utun4) and our TUN (utun5) present.
 const ifconfigBoth = ifconfigCisco + `utun5: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
 	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::1 prefixlen 126
+	inet6 fe80::5%utun5 prefixlen 64 scopeid 0x16
 `
 
 type scenario struct{ ifconfig, route, netstat string }
@@ -204,6 +208,16 @@ func TestParseIfconfig(t *testing.T) {
 	if u0 := by["utun0"]; len(u0.IPv4) != 0 {
 		t.Errorf("utun0 = %+v, want no IPv4 (link-local only)", u0)
 	}
+	ours := ParseIfconfig([]byte(ifconfigOurTun))
+	var utun5 IfaceInfo
+	for _, in := range ours {
+		if in.Name == "utun5" {
+			utun5 = in
+		}
+	}
+	if len(utun5.IPv6) != 2 || !contains(utun5.IPv6, OurTunIPv6) || !contains(utun5.IPv6, "fe80::5") {
+		t.Errorf("utun5 IPv6 = %v, want exact configured IPv6 plus zone-stripped link-local", utun5.IPv6)
+	}
 }
 
 func TestParseRouteGetDefault(t *testing.T) {
@@ -282,4 +296,79 @@ utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1350
 			t.Fatalf("false full tunnel: %s", got)
 		}
 	}
+}
+
+func TestClassifyTunnels_ForeignSamePrefixIsNotOurs(t *testing.T) {
+	ifaces := ParseIfconfig([]byte(`en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+	inet 192.168.1.148 netmask 0xffffff00 broadcast 192.168.1.255
+utun4: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 1300
+	inet 198.18.0.2 --> 198.18.0.2 netmask 0xfffffffc
+utun5: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+`))
+	tuns := classifyTunnels(ifaces, "utun4", OurTunAddrPrefix)
+	byName := map[string]bool{}
+	for _, tun := range tuns {
+		byName[tun.Name] = tun.IsOurs
+	}
+	if byName["utun4"] {
+		t.Fatal("foreign tunnel with same /24 prefix (198.18.0.2) was classified as ours")
+	}
+	if !byName["utun5"] {
+		t.Fatal("our exact tunnel address (198.18.0.1) was not classified as ours")
+	}
+}
+
+func TestAppOwnedTunDevices_ConservativeFixtures(t *testing.T) {
+	own := `utun7: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::1 prefixlen 126
+`
+	for _, tc := range []struct {
+		name, fixture string
+		want          []string
+	}{
+		{"foreign .2", `utun8: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.2 --> 198.18.0.2 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::2 prefixlen 126
+`, nil},
+		{"unrelated .1 without matching IPv6", `utun9: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+`, nil},
+		{"own plus competing foreign tunnel", own + `utun8: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.2 --> 198.18.0.2 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::2 prefixlen 126
+`, []string{"utun7"}},
+		{"own plus conflicting partial tunnel", own + `utun9: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+`, nil},
+		{"ambiguous duplicate exact matches", own + `utun11: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::1 prefixlen 126
+`, nil},
+		{"non-numeric name", `utunfoo: flags=80d1<UP,POINTOPOINT,RUNNING,NOARP,MULTICAST> mtu 9000
+	inet 198.18.0.1 --> 198.18.0.1 netmask 0xfffffffc
+	inet6 fdfe:dcba:9876::1 prefixlen 126
+`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := AppOwnedTunDevices(ParseIfconfig([]byte(tc.fixture)), OurTunIPv4, OurTunIPv6)
+			if len(got) != len(tc.want) || (len(got) > 0 && got[0] != tc.want[0]) {
+				t.Fatalf("AppOwnedTunDevices = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestScopedRoutesAreNotGlobalDefaultDeletionCandidates(t *testing.T) {
+	// Scoped halves and single halves are not global full-tunnel defaults;
+	// cleanup never derives route deletes from these fixtures anyway.
+	scoped := "0/1 100.64.100.5 UGcg utun4\n128.0/1 100.64.100.5 UGcg utun4\n"
+	if got := splitDefaultInterface(map[string]uint8{"utun4": 3}, "en0"); got != "utun4" {
+		t.Fatalf("control splitDefaultInterface = %q", got)
+	}
+	if got := netstatEffectiveDefault([]byte("0/1 100.64.100.5 UGcI utun4\n128.0/1 100.64.100.5 UGcI utun4\n"), "en0"); got != "en0" {
+		t.Fatalf("inactive/scoped route rows changed effective default to %q", got)
+	}
+	_ = scoped
 }

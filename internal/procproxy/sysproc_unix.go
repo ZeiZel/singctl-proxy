@@ -2,7 +2,13 @@
 
 package procproxy
 
-import "syscall"
+import (
+	"os"
+	"syscall"
+)
+
+// terminateProcess sends SIGTERM on Unix.
+func terminateProcess(p *os.Process) error { return p.Signal(syscall.SIGTERM) }
 
 // userSysProcAttr returns SysProcAttr that makes the child run as uid/gid instead
 // of inheriting root, in a new session (setsid) so it survives the parent and

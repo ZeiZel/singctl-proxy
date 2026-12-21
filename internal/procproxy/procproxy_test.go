@@ -83,14 +83,14 @@ func TestStripMallocStackLogging(t *testing.T) {
 
 func TestConfig_Defaults(t *testing.T) {
 	c := Config{}.withDefaults()
-	if c.SocksAddr != defaultSocksAddr || c.Gateway != defaultGateway || c.Mark != defaultMark {
+	if c.SocksAddr != defaultSocksAddr || c.HTTPAddr != defaultHTTPAddr {
 		t.Errorf("defaults not applied: %+v", c)
 	}
 }
 
 func TestEnvRouter_LaunchAndRoute(t *testing.T) {
 	r := newEnvRouter(Config{})
-	// RemovePID is a no-op off Linux (a restarted process can't be un-routed).
+	// RemovePID is a no-op in the fallback (a restarted process can't be un-routed).
 	if err := r.RemovePID(context.Background(), 1); err != nil {
 		t.Errorf("RemovePID should be a no-op, got %v", err)
 	}

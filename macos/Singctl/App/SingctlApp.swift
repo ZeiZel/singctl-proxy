@@ -198,12 +198,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             item.target = self
             item.representedObject = mode
             item.state = (mode == currentMode) ? .on : .off
+            item.isEnabled = !presentation.blocksModeChange
             menu.addItem(item)
         }
         if case .offline = presentation {
             let unavailable = NSMenuItem(title: "Mode unavailable — daemon offline", action: nil, keyEquivalent: "")
             unavailable.isEnabled = false
             menu.addItem(unavailable)
+        }
+        if store.daemonRunning, !store.status.warning.isEmpty {
+            let warning = NSMenuItem(title: store.status.warning, action: nil, keyEquivalent: "")
+            warning.isEnabled = false
+            menu.addItem(warning)
         }
 
         menu.addItem(.separator())
@@ -580,8 +586,10 @@ private struct MenuBarContentView: View {
 
     private var presentationTone: Color {
         switch store.modePresentation {
-        case .switching:
+        case .switching, .stopping:
             return .sWarn
+        case .protecting, .vpnLost:
+            return .sDanger
         case .active(let mode):
             switch mode {
             case "vpn": return .sOk
@@ -611,6 +619,12 @@ private struct MenuBarContentView: View {
                     .font(.appCaption)
                     .foregroundStyle(Color.sTextDim)
                     .fixedSize(horizontal: false, vertical: true)
+                if store.daemonRunning, !store.status.warning.isEmpty {
+                    Text(store.status.warning)
+                        .font(.appCaption.weight(.medium))
+                        .foregroundStyle(Color.sDanger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             #if !APPSTORE
@@ -630,7 +644,7 @@ private struct MenuBarContentView: View {
                     SegmentedControl(
                         options: modeOptions,
                         selection: modeBinding,
-                        disabled: isApplyingMode || store.hasPendingModeChange
+                        disabled: isApplyingMode || store.hasPendingModeChange || presentation.blocksModeChange
                     )
                     if store.hasPendingModeChange {
                         Text("Waiting for confirmation…")

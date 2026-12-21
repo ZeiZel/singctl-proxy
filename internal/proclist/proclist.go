@@ -1,7 +1,7 @@
 // Package proclist enumerates running processes that have network sockets,
 // together with their local ports and program name, so the user can pick one to
-// route through the proxy. It is platform-split (lsof on macOS, /proc on Linux)
-// with pure, fixture-tested parsers; unsupported platforms return an empty list.
+// route through the proxy. macOS uses lsof + ps with pure, fixture-tested
+// parsers; unsupported platforms return an explicit error (not an empty list).
 package proclist
 
 import (
@@ -22,10 +22,10 @@ type Process struct {
 // the network activity of all its helper/forked descendants folded in. Apps like
 // Cursor/Chrome fork a swarm of helper processes (GPU, renderer, "Helper"); the
 // picker collapses that swarm into one row so the target is easy to find, and
-// routing the main PID routes the whole tree (the Linux cgroup captures
-// descendants; see procproxy).
+// routing the main PID routes the whole app (the macOS system extension captures
+// the bundle's descendants; see procproxy).
 type App struct {
-	PID      int   // the app's main/root process
+	PID      int // the app's main/root process
 	Name     string
 	Ports    []int // ports of the whole process tree, sorted, deduped
 	Children int   // number of helper processes folded under this app (0 = standalone)

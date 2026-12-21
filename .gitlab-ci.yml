@@ -24,8 +24,9 @@ test:go:
   script:
     - go vet ./...
     - go test ./...
-    - (cd third_party/sing-box && go test ./transport/v2raygrpclite)
+    - (cd third_party/sing-box && go test ./common/urltest ./transport/v2raygrpclite)
     - make build
+    - make build-windows
     - make test-singbox-decode
 release:macos:
   stage: release
@@ -35,10 +36,12 @@ release:macos:
       when: manual
   allow_failure: true
   script:
-    - make build-macos
+    - make build-macos VERSION="${CI_COMMIT_TAG#v}"
+    - lipo -create bin/singctl-darwin-arm64 bin/singctl-darwin-amd64 -output bin/singctl-universal
     - make app-macos DEVELOPMENT_TEAM=S3UCF4USYC
-    - make pkg-macos PKG_VERSION="${CI_COMMIT_TAG#v}" CLI_BIN=bin/singctl-darwin-arm64
+    - make pkg-macos PKG_VERSION="${CI_COMMIT_TAG#v}" CLI_BIN="$PWD/bin/singctl-universal"
     - mkdir -p out
+    - cp bin/singctl-universal out/singctl
     - cp bin/singctl-darwin-* dist/*.pkg dist/*.dmg out/ 2>/dev/null || true
   artifacts:
     paths: [out/]

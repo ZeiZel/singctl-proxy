@@ -32,6 +32,7 @@ type Config struct {
 	URLTestTolerance int
 	LogPath          string   // child stdout/stderr destination ("" = /dev/null)
 	LockFile         *os.File // parent-owned lifetime lock passed to the child
+	VPNFailClosed    bool     // opt-in fail-closed emergency blocking for VPN loss
 }
 
 // BuildArgs renders the child's argv (without the program name). It mirrors the
@@ -65,6 +66,9 @@ func BuildArgs(c Config) []string {
 	}
 	if c.URLTestTolerance > 0 {
 		args = append(args, "--urltest-tolerance", strconv.Itoa(c.URLTestTolerance))
+	}
+	if c.VPNFailClosed {
+		args = append(args, "--vpn-fail-closed")
 	}
 	return args
 }

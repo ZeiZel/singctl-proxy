@@ -289,6 +289,50 @@ struct SingctlPreviewMain {
         precondition(ackStore.modePresentation == .active(mode: "vpn"))
         _ = ackCancellable
 
+        // Safety states: stopping/protecting/lost must never present as active
+        // VPN, and warnings/protection flags from STATUS must round-trip.
+        for mode in ["stopping", "protecting", "vpn-lost"] {
+            let status = DaemonStatus(
+                pid: 2, mode: mode, startedAt: "2026-12-21T10:00:00Z",
+                ciscoActive: false, proxyBypass: false, physIface: "en0",
+                netextSupported: true, netextAvailable: false,
+                warning: "VPN tunnel lost", protectionActive: mode == "protecting",
+                vpnFailClosed: true
+            )
+            let safetyStore = LiveStore.previewSnapshot(
+                backend: DemoBackend(), status: status,
+                trafficSamples: [], totalUp: 0, totalDown: 0,
+                connections: [], latency: .empty
+            )
+            precondition(safetyStore.status.warning == "VPN tunnel lost")
+            precondition(safetyStore.status.protectionActive == (mode == "protecting"))
+            precondition(safetyStore.status.vpnFailClosed)
+            precondition(!safetyStore.modePresentation.isAssertingActiveRouting)
+            precondition(safetyStore.telemetryIsStale)
+            precondition(safetyStore.modePresentation != .active(mode: "vpn"))
+            precondition(safetyStore.modePresentation.title != "VPN active")
+            if mode == "stopping" {
+                precondition(safetyStore.modePresentation == .stopping)
+                precondition(safetyStore.modePresentation.blocksModeChange)
+            } else if mode == "protecting" {
+                precondition(safetyStore.modePresentation == .protecting)
+                precondition(!safetyStore.modePresentation.blocksModeChange)
+            } else {
+                precondition(safetyStore.modePresentation == .vpnLost)
+            }
+        }
+        precondition(LivePollingCadence.forDaemon(running: true, mode: "protecting").status == 3)
+        let decodedLegacy = try! JSONDecoder().decode(
+            DaemonStatus.self,
+            from: Data(#"{"pid":1,"mode":"proxy"}"#.utf8)
+        )
+        precondition(decodedLegacy.warning.isEmpty && !decodedLegacy.protectionActive && !decodedLegacy.vpnFailClosed)
+        let decodedSafety = try! JSONDecoder().decode(
+            DaemonStatus.self,
+            from: Data(#"{"pid":1,"mode":"protecting","warning":"VPN lost","protection_active":true,"vpn_fail_closed":true}"#.utf8)
+        )
+        precondition(decodedSafety.protectionActive && decodedSafety.vpnFailClosed && decodedSafety.warning == "VPN lost")
+
         print("Dashboard mode switch checks passed")
     }
 
@@ -739,7 +783,8 @@ private final class DemoBackend: Backend {
     private var settings = Settings(
         socksPort: 1080, clashEnabled: true, clashAddr: "127.0.0.1:9090",
         urlTestURL: "https://www.gstatic.com/generate_204", urlTestInterval: "3m",
-        urlTestTolerance: 50, saveProfile: true, autostartMode: "proxy"
+        urlTestTolerance: 50, saveProfile: true, autostartMode: "proxy",
+        vpnFailClosed: true
     )
 
     private var currentProxyGroup = ProxyGroup(

@@ -47,10 +47,18 @@ done
 
 die() { echo "error: $*" >&2; exit 1; }
 step() { echo; echo "════ $* ════"; }
+is_universal() {
+	if [ -f "$1" ] && lipo -archs "$1" 2>/dev/null | python3 -c 'import sys; a=set(sys.stdin.read().split()); raise SystemExit(0 if {"arm64","x86_64"} <= a else 1)'; then
+		echo yes
+	else
+		echo no
+	fi
+}
 
 # --- 0. Prerequisites -------------------------------------------------------
 step "prerequisites"
 command -v go >/dev/null || die "go not found"
+command -v lipo >/dev/null || die "lipo not found (install Xcode command line tools)"
 if [ "$SKIP_APP" = "0" ]; then
 	command -v xcodegen >/dev/null || die "xcodegen not found (brew install xcodegen)"
 	command -v xcodebuild >/dev/null || die "xcodebuild not found (install Xcode)"
@@ -78,12 +86,23 @@ echo "notarization     : ${NOTARY_PROFILE:-<skipped, NOTARY_PROFILE unset>}"
 step "version -> $VERSION"
 "$REPO_ROOT/scripts/set-version.sh" "$VERSION"
 
-# --- 2. CLI / daemon --------------------------------------------------------
+# --- 2. CLI / daemon (universal) -------------------------------------------
 # VERSION is passed explicitly: the Makefile otherwise derives it from
 # `git describe`, which yields something like "782b7d7-dirty" in an untagged or
-# dirty tree and would stamp that into `singctl --version`.
-step "build CLI (bin/singctl)"
-make build VERSION="$VERSION"
+# dirty tree and would stamp that into `singctl --version`. Build both CGO
+# slices with the shipping tags, then lipo them BEFORE any signing/packaging so
+# the staged CLI is a single universal arm64+x86_64 binary.
+step "build universal CLI (arm64 + amd64 slices, lipo)"
+make build-macos VERSION="$VERSION"
+UNIVERSAL_CLI="$REPO_ROOT/bin/singctl-universal"
+lipo -create \
+	"$REPO_ROOT/bin/singctl-darwin-arm64" \
+	"$REPO_ROOT/bin/singctl-darwin-amd64" \
+	-output "$UNIVERSAL_CLI"
+chmod 0755 "$UNIVERSAL_CLI"
+if [ "$(is_universal "$UNIVERSAL_CLI")" != "yes" ]; then
+	die "lipo did not produce a universal arm64+x86_64 CLI"
+fi
 
 # --- 3. App + embedded system extension ------------------------------------
 if [ "$SKIP_APP" = "1" ]; then
@@ -98,26 +117,63 @@ step "build installers (dist/)"
 CODESIGN_IDENTITY="$CODESIGN_IDENTITY" \
 INSTALLER_IDENTITY="$INSTALLER_IDENTITY" \
 NOTARY_PROFILE="${NOTARY_PROFILE:-}" \
-	make pkg-macos PKG_VERSION="$VERSION"
+	make pkg-macos PKG_VERSION="$VERSION" CLI_BIN="$UNIVERSAL_CLI"
 
 # --- 5. Verify --------------------------------------------------------------
 # Everything below re-reads the artifacts on disk. It must never trust what the
 # build steps printed.
 step "verify"
+# Everything below re-reads the artifacts on disk. It must never trust what the
+# build steps printed. Both slices of every shipped Mach-O are inspected: the
+# universal CLI is lipo-thinned per architecture so `go version -m` reads real
+# per-slice build metadata, linker version, tags and XHTTP support.
 APP="$REPO_ROOT/macos/Singctl/build/Build/Products/Release/Singctl.app"
 PKG="$REPO_ROOT/dist/singctl-${VERSION}.pkg"
 DMG="$REPO_ROOT/dist/singctl-${VERSION}.dmg"
+WORK_TMP="$(mktemp -d)"
+trap 'rm -rf "$WORK_TMP"' EXIT
 fail=0
 check() { # check <description> <actual> <expected>
 	if [ "$2" = "$3" ]; then
-		printf '  ok   %-34s %s\n' "$1" "$2"
+		printf '  ok   %-40s %s\n' "$1" "$2"
 	else
-		printf '  FAIL %-34s %s (want %s)\n' "$1" "$2" "$3"
+		printf '  FAIL %-40s %s (want %s)\n' "$1" "$2" "$3"
 		fail=1
 	fi
 }
-check "CLI Go build metadata" "$(go version -m "$REPO_ROOT/bin/singctl" 2>/dev/null | python3 -c 'import sys; print("yes" if ": go1" in sys.stdin.readline() else "no")')" "yes"
-check "CLI linker version" "$(go version -m "$REPO_ROOT/bin/singctl" 2>/dev/null | python3 "$REPO_ROOT/scripts/read-linker-version.py")" "$VERSION"
+verify_go_binary_slices() { # verify_go_binary_slices <label> <binary>
+	label="$1"
+	bin="$2"
+	check "$label universal (arm64+x86_64)" "$(is_universal "$bin")" "yes"
+	for arch in arm64 x86_64; do
+		thin="$WORK_TMP/$(printf '%s-%s' "$label" "$arch" | tr ' /' '__')"
+		if ! lipo -thin "$arch" "$bin" -output "$thin" >/dev/null 2>&1; then
+			check "$label [$arch] lipo thin" "no" "yes"
+			continue
+		fi
+		check "$label [$arch] Go metadata" "$(go version -m "$thin" 2>/dev/null | python3 -c 'import sys; print("yes" if ": go1" in sys.stdin.readline() else "no")')" "yes"
+		check "$label [$arch] linker version" "$(go version -m "$thin" 2>/dev/null | python3 "$REPO_ROOT/scripts/read-linker-version.py")" "$VERSION"
+		# Protocol support is gated by sing-box build tags, and getting one wrong is
+		# invisible until a user's key fails: read them back from each thin slice.
+		shipped_tags="$(go version -m "$thin" 2>/dev/null | sed -n 's/.*build[[:space:]]*-tags=//p' | head -1)"
+		for tag in singbox with_utls with_clash_api with_quic with_wireguard with_gvisor; do
+			case ",$shipped_tags," in
+				*",$tag,"*) present=yes ;;
+				*) present=no ;;
+			esac
+			check "$label [$arch] build tag $tag" "$present" "yes"
+		done
+		# Substring, not an anchored match: the outbound type name is embedded in a
+		# larger string constant. Counted rather than `grep -q`, because grep -q
+		# closes the pipe early, `strings` dies of SIGPIPE and `set -o pipefail`
+		# then reports the whole pipeline as failed even on a match.
+		xhttp_hits="$(strings "$thin" 2>/dev/null | grep -c 'vless-xhttp' || true)"
+		check "$label [$arch] XHTTP support" \
+			"$([ "${xhttp_hits:-0}" -gt 0 ] && echo yes || echo no)" "yes"
+	done
+}
+
+verify_go_binary_slices "CLI" "$UNIVERSAL_CLI"
 check "Singctl.app version" \
 	"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist" 2>/dev/null)" \
 	"$VERSION"
@@ -129,54 +185,36 @@ check "ProxyExtension version" \
 # an app that installs without an icon is easy to miss and hard to explain.
 check "Singctl.app has an icon" \
 	"$([ -f "$APP/Contents/Resources/AppIcon.icns" ] && echo yes || echo no)" "yes"
+check "Singctl.app executable universal" \
+	"$(is_universal "$APP/Contents/MacOS/Singctl")" "yes"
+check "ProxyExtension executable universal" \
+	"$(is_universal "$APP/Contents/Library/SystemExtensions/ProxyExtension.systemextension/Contents/MacOS/ProxyExtension")" "yes"
 
 # The installer is what the user actually runs, so verify what is INSIDE it
 # rather than the build outputs it was assembled from — that is exactly how a
-# 1.5.0 .pkg containing a 1.4.1 app got shipped. build-installers.sh deletes its
-# staging tree on the way out, so expand the finished package.
-EXPAND_DIR="$(mktemp -d)"
-trap 'rm -rf "$EXPAND_DIR"' EXIT
-if pkgutil --expand-full "$PKG" "$EXPAND_DIR/pkg" >/dev/null 2>&1; then
-	SHIPPED_CLI="$(find "$EXPAND_DIR/pkg" -path '*usr/local/bin/singctl' -type f 2>/dev/null | head -1)"
-	SHIPPED_APP_PLIST="$(find "$EXPAND_DIR/pkg" -path '*Singctl.app/Contents/Info.plist' -type f 2>/dev/null | head -1)"
-	check "CLI inside the .pkg Go metadata" "$(go version -m "$SHIPPED_CLI" 2>/dev/null | python3 -c 'import sys; print("yes" if ": go1" in sys.stdin.readline() else "no")')" "yes"
-	check "CLI inside the .pkg linker version" "$(go version -m "$SHIPPED_CLI" 2>/dev/null | python3 "$REPO_ROOT/scripts/read-linker-version.py")" "$VERSION"
+# 1.5.0 .pkg containing a 1.4.1 app got shipped.
+EXPAND_DIR="$WORK_TMP/pkg"
+if pkgutil --expand-full "$PKG" "$EXPAND_DIR" >/dev/null 2>&1; then
+	SHIPPED_CLI="$(find "$EXPAND_DIR" -path '*usr/local/bin/singctl' -type f 2>/dev/null | head -1)"
+	SHIPPED_APP_PLIST="$(find "$EXPAND_DIR" -path '*Singctl.app/Contents/Info.plist' -type f 2>/dev/null | head -1)"
+	SHIPPED_APP_EXEC="$(find "$EXPAND_DIR" -path '*Singctl.app/Contents/MacOS/Singctl' -type f 2>/dev/null | head -1)"
+	SHIPPED_EXT_EXEC="$(find "$EXPAND_DIR" -path '*ProxyExtension.systemextension/Contents/MacOS/ProxyExtension' -type f 2>/dev/null | head -1)"
+	verify_go_binary_slices "CLI inside .pkg" "$SHIPPED_CLI"
 	check "app inside the .pkg" \
 		"$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$SHIPPED_APP_PLIST" 2>/dev/null)" \
 		"$VERSION"
-	# Substring, not an anchored match: the outbound type name is embedded in a
-	# larger string constant. Counted rather than `grep -q`, because grep -q
-	# closes the pipe early, `strings` dies of SIGPIPE and `set -o pipefail`
-	# then reports the whole pipeline as failed even on a match.
-	xhttp_hits="$(strings "$SHIPPED_CLI" 2>/dev/null | grep -c 'vless-xhttp' || true)"
-	check "XHTTP support compiled in" \
-		"$([ "${xhttp_hits:-0}" -gt 0 ] && echo yes || echo no)" "yes"
-
-	# Protocol support is gated by sing-box build tags, and getting one wrong is
-	# invisible until a user's key fails: without with_quic the hysteria /
-	# hysteria2 / tuic outbounds parse fine and then refuse to start; without
-	# with_utls REALITY does not work; without with_wireguard the wireguard
-	# endpoint parses fine and then refuses to construct. Read the tags back
-	# out of the shipped binary rather than trusting what the Makefile was
-	# supposed to pass.
-	shipped_tags="$(go version -m "$SHIPPED_CLI" 2>/dev/null | sed -n 's/.*build[[:space:]]*-tags=//p' | head -1)"
-	for tag in singbox with_utls with_clash_api with_quic with_wireguard with_gvisor; do
-		case ",$shipped_tags," in
-			*",$tag,"*) present=yes ;;
-			*) present=no ;;
-		esac
-		check "build tag $tag" "$present" "yes"
-	done
+	check "app executable inside .pkg universal" "$(is_universal "$SHIPPED_APP_EXEC")" "yes"
+	check "extension executable inside .pkg universal" "$(is_universal "$SHIPPED_EXT_EXEC")" "yes"
 
 	# Only the generic rules template ships (personal rules are user-owned and
 	# must never land in a package): the template must be present, and a
 	# personal singctl-proxy-rules.ini must not.
-	shipped_template="$(find "$EXPAND_DIR/pkg" -path '*usr/local/share/singctl/singctl-proxy-rules.example.ini' -type f 2>/dev/null | head -1)"
+	shipped_template="$(find "$EXPAND_DIR" -path '*usr/local/share/singctl/singctl-proxy-rules.example.ini' -type f 2>/dev/null | head -1)"
 	check "rules template shipped" "$([ -n "$shipped_template" ] && echo yes || echo no)" "yes"
-	shipped_personal="$(find "$EXPAND_DIR/pkg" -name 'singctl-proxy-rules.ini' -type f 2>/dev/null | head -1)"
+	shipped_personal="$(find "$EXPAND_DIR" -name 'singctl-proxy-rules.ini' -type f 2>/dev/null | head -1)"
 	check "personal rules not shipped" "$([ -z "$shipped_personal" ] && echo yes || echo no)" "yes"
 else
-	printf '  FAIL %-34s could not expand the package\n' "inspect .pkg contents"
+	printf '  FAIL %-40s could not expand the package\n' "inspect .pkg contents"
 	fail=1
 fi
 

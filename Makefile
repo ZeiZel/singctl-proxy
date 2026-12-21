@@ -248,7 +248,7 @@ set-version:
 # built; signing/notarization apply only when the identity/cred env vars are set.
 # Prefer `make release-macos` — it also stamps versions and verifies the result.
 pkg-macos:
-	PKG_VERSION="$(PKG_VERSION)" packaging/macos/build-installers.sh
+	PKG_VERSION="$(PKG_VERSION)" CLI_BIN="$(CLI_BIN)" packaging/macos/build-installers.sh
 
 clean:
 	rm -rf bin dist

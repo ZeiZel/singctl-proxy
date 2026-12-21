@@ -16,10 +16,15 @@ package netext
 
 import (
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"sort"
 	"strings"
 )
+
+// ErrUnsupported is returned by extension-only mutations on platforms without
+// the macOS ProxyExtension. The controller never reports fake success there.
+var ErrUnsupported = errors.New("netext: macOS system extension is not supported on this platform")
 
 // ExtensionID is the bundle identifier of the system extension; AppGroup is the
 // shared container the extension reads config.json from. Kept in sync with

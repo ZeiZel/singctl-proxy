@@ -569,3 +569,30 @@ func TestAdoptRejectsUnrelatedDescriptor(t *testing.T) {
 		t.Fatal("empty configuration directory accepted")
 	}
 }
+
+func TestStatusSafetyFieldsJSON(t *testing.T) {
+	in := Status{
+		PID: 42, Mode: "protecting", StartedAt: "t0",
+		Warning: "VPN tunnel lost", ProtectionActive: true, VPNFailClosed: true,
+	}
+	data, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("unmarshal map: %v", err)
+	}
+	for _, key := range []string{"warning", "protection_active", "vpn_fail_closed"} {
+		if _, ok := raw[key]; !ok {
+			t.Errorf("status JSON missing %q: %s", key, data)
+		}
+	}
+	var out Status
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if out != in {
+		t.Errorf("round-trip = %+v, want %+v", out, in)
+	}
+}

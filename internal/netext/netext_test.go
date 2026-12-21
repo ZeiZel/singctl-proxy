@@ -2,6 +2,7 @@ package netext
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -64,12 +65,21 @@ func TestTargetSet(t *testing.T) {
 func TestNewController_Platform(t *testing.T) {
 	c := New("127.0.0.1", 1080)
 	isolateController(t, c)
-	if err := c.AddTarget("com.x"); err != nil {
-		t.Errorf("AddTarget should not error: %v", err)
+	err := c.AddTarget("com.x")
+	if Supported {
+		if err != nil {
+			t.Errorf("AddTarget on supported platform should not error: %v", err)
+		}
+	} else {
+		if !errors.Is(err, ErrUnsupported) {
+			t.Errorf("AddTarget off macOS = %v, want ErrUnsupported (never fake success)", err)
+		}
+		if err := c.SetTargets([]string{"com.x"}); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("SetTargets off macOS = %v, want ErrUnsupported", err)
+		}
 	}
-	// A no-op controller (non-darwin) stays empty and unavailable; the real
-	// darwin one is unavailable in CI too (extension not installed). Either way
-	// Available must not panic and the path resolver must be callable.
+	// The real darwin controller is unavailable in CI too (extension not
+	// installed); Availability/probes must remain callable everywhere.
 	_ = c.Available()
 	_ = BundleID("/Applications/Cursor.app")
 	_ = BundleIDForPID(0)

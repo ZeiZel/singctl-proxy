@@ -57,6 +57,17 @@ level, which keeps errors but drops the per-connection log firehose.
 .B \-\-vpn
 Enable VPN (TUN) mode on start.
 .TP
+.B \-\-vpn\-fail\-closed
+Opt in (macOS only) to best-effort VPN loss blocking: if singctl's own TUN
+forwarder disappears unexpectedly (confirmed after startup grace), start an
+isolated sing-box blocking TUN with strict IPv4/IPv6 default routes instead of
+falling back to proxy mode. Only packets that actually reach that blocking TUN
+are routed to the block outbound (including DNS packets that reach it); this is
+best effort after detection, with no all-traffic or DNS guarantee, and it stops
+if singctl itself dies. It also does not cover upstream server loss while the
+TUN remains intact, never overrides Cisco, and never edits pf/global firewall
+rules. Persisted in the config directory.
+.TP
 .BR \-p ", " \-\-proxy
 Enable proxy mode on start.
 .TP
@@ -91,19 +102,19 @@ How often servers are re-probed (e.g. 3m). Default: 3m.
 Latency hysteresis before switching the active server. Default: 50.
 .TP
 .BI \-\-route\-pid " pid"
-Route an already-running process's traffic through the proxy. Linux only
-(cgroup v2 + nftables); repeatable. Requires VPN mode (the TUN must be up).
+Route an already-running process's traffic through the proxy. On macOS this
+uses the ProxyExtension system extension (requires it installed and approved);
+other platforms do not provide native per-PID routing. Repeatable.
 .TP
 .B \-\-launch " \-\- cmd args..."
-Run a command with its traffic routed through the proxy. On Linux this uses real
-interception; on other platforms it injects proxy environment variables
+Run a command with its traffic routed through the proxy. On macOS this uses
+the system extension; on other platforms it injects proxy environment variables
 (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) into the child, which only covers env-aware
 applications.
 .TP
 .BI \-\-restart\-pid " pid"
 Recover a running process's command line, terminate it, and relaunch it routed
-through the proxy. Best-effort (argv via ps); the only way to proxy an
-already-running process on macOS. Repeatable.
+through the proxy. Best-effort (argv via ps). Repeatable.
 .TP
 .B \-\-attach
 Attach to an already-running singctl instance (started, e.g., with

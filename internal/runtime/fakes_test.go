@@ -31,6 +31,7 @@ func (b *blockingCore) Close() error { return b.closeErr }
 type fakeBuilder struct {
 	proxyErr   error
 	fwdErr     error
+	blockErr   error
 	proxyCalls []string // physIface arg of each ProxyConfig call, in order
 	fwdCalls   int
 }
@@ -49,6 +50,13 @@ func (b *fakeBuilder) ForwarderConfig() ([]byte, error) {
 		return nil, b.fwdErr
 	}
 	return []byte(`{"fwd":1}`), nil
+}
+
+func (b *fakeBuilder) BlockingConfig() ([]byte, error) {
+	if b.blockErr != nil {
+		return nil, b.blockErr
+	}
+	return []byte(`{"block":1}`), nil
 }
 
 type fakeProber struct {

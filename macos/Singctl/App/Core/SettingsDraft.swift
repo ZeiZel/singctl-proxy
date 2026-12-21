@@ -5,6 +5,7 @@ enum SettingsDraft {
     static func normalized(_ settings: Settings) -> Settings {
         var result = settings
         result.autostartMode = settings.autostartMode ?? "off"
+        result.vpnFailClosed = settings.vpnFailClosed ?? false
         return result
     }
 

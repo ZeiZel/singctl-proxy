@@ -36,7 +36,7 @@ func NewClient(externalController, secret string) *Client {
 }
 
 // Metadata mirrors the connection metadata sing-box reports. Ports are strings
-// in the wire format; SourcePortNum parses SourcePort for the /proc resolver.
+// in the wire format; SourcePortNum parses SourcePort for the process resolver.
 type Metadata struct {
 	Network         string `json:"network"`
 	Type            string `json:"type"`

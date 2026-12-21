@@ -125,6 +125,23 @@ func URLTest(ctx context.Context, link string, detour N.Dialer) (t uint16, err e
 		return
 	}
 	resp.Body.Close()
-	t = uint16(time.Since(start) / time.Millisecond)
+	// Successful samples must stay in the protocol's positive range: 0 is
+	// reserved for failure/unknown in URLTestHistory and Clash history, so a
+	// sub-millisecond loopback probe rounds up to 1ms; saturate rather than
+	// wrapping uint16 on very slow but successful probes.
+	t = clampDelay(time.Since(start))
 	return
+}
+
+// clampDelay converts a successful probe duration to milliseconds in 1..65535.
+// Callers only invoke it on success, so failures remain 0/unknown.
+func clampDelay(elapsed time.Duration) uint16 {
+	ms := elapsed / time.Millisecond
+	if ms < 1 {
+		return 1
+	}
+	if ms > 65535 {
+		return 65535
+	}
+	return uint16(ms)
 }

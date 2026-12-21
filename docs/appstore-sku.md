@@ -8,9 +8,9 @@
 
 ## Why a separate SKU
 
-The shipping (Developer-ID) product is a **root daemon** (LaunchDaemon/systemd)
-that owns a TUN device, manipulates routes, and does per-app routing via
-cgroup/nftables (Linux) or a system extension (macOS). The unprivileged Wails GUI
+The shipping (Developer-ID) product is a **root daemon** (LaunchDaemon) that
+owns a TUN device, manipulates routes, and does per-app routing via a system
+extension (macOS). The unprivileged Wails GUI
 drives it over a Unix control socket. **None of that is allowed inside the App
 Store sandbox**: no root, no setuid helpers, no route table edits, no system
 extension, no arbitrary Unix sockets to a privileged process. clash-verge-rev hits
@@ -28,7 +28,7 @@ as an **app extension (appex)** bundled in a sandboxed container app, driven by
 | System-wide VPN (TUN) | ✅ root daemon | ✅ NEPacketTunnelProvider |
 | VLESS multi-key failover (urltest) | ✅ | ✅ (same sing-box core) |
 | Live connections / traffic / latency | ✅ Clash API | ✅ via Libbox command client |
-| **Per-app routing** (cgroup/nft / system extension) | ✅ | ❌ not possible in sandbox |
+| **Per-app routing** (macOS system extension) | ✅ | ❌ not possible in sandbox |
 | Root daemon + control socket + `--attach`/CLI | ✅ | ❌ replaced by NETunnelProviderManager |
 | Boot-start service | ✅ | ⚠️ "on-demand" VPN rules only |
 | Cisco AnyConnect coexistence (observe-only) | ✅ | ⚠️ limited (no route inspection in sandbox) |

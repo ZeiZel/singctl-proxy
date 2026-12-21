@@ -124,3 +124,27 @@ func TestIntroMarker(t *testing.T) {
 		t.Error("after MarkIntroSeen, HasSeenIntro should be true")
 	}
 }
+
+func TestVPNFailClosed_DefaultsFalseAndRoundTrips(t *testing.T) {
+	fs := newFakeFS()
+	s := NewStore(fs, "/home/u", 1000, 1000)
+
+	got, err := s.LoadVPNFailClosed()
+	if err != nil || got {
+		t.Fatalf("fresh LoadVPNFailClosed = (%v,%v), want (false,nil)", got, err)
+	}
+	if err := s.SaveVPNFailClosed(true); err != nil {
+		t.Fatalf("SaveVPNFailClosed(true): %v", err)
+	}
+	got, err = s.LoadVPNFailClosed()
+	if err != nil || !got {
+		t.Fatalf("LoadVPNFailClosed after true = (%v,%v), want (true,nil)", got, err)
+	}
+	if err := s.SaveVPNFailClosed(false); err != nil {
+		t.Fatalf("SaveVPNFailClosed(false): %v", err)
+	}
+	got, err = s.LoadVPNFailClosed()
+	if err != nil || got {
+		t.Fatalf("LoadVPNFailClosed after false = (%v,%v), want (false,nil)", got, err)
+	}
+}

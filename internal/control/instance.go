@@ -81,24 +81,12 @@ func ReadInstance(dir string) (Instance, error) {
 // RemoveInstance deletes the advertisement file (best-effort).
 func RemoveInstance(dir string) { _ = os.Remove(InstancePath(dir)) }
 
-// IsAlive reports whether a PID is a live process (signal 0 probe).
+// IsAlive reports whether a PID is a live process.
 func IsAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	// signal 0 probes existence without delivering a signal. nil means the
-	// process is alive and ours; EPERM means it's alive but owned by another
-	// user (the common case here: a root LaunchDaemon probed by the per-user
-	// GUI/CLI) — still alive. Only ESRCH means it's truly gone.
-	err = p.Signal(syscall.Signal(0))
-	if err == nil || errors.Is(err, syscall.EPERM) {
-		return true
-	}
-	return false
+	return isProcessAlive(pid)
 }
 
 // IsCurrent verifies the advertised process through its control socket. PID

@@ -174,6 +174,20 @@ a new third-party dependency, and its own support burden across sing-box
 upgrades. It reuses phase 1's config-input plumbing and the engine seam, which
 is why it comes second.
 
+## Phase 1.17.0 — VLESS gRPC isolation and URLTest timing
+
+- VLESS gRPC links that omit `grpcMaxTransports` render `max_transports: 2`
+  (bounded adaptive two-transport isolation for short requests during long
+  streams). Explicit `grpcMaxTransports=1` opts out; `1..4` stay valid and are
+  preserved across `SetLabel` round-trips. The vendored `v2raygrpclite`
+  unconfigured default remains 1, and the cold-start/cooldown/reset semantics
+  are unchanged. The loopback HTTP/2 test/benchmark compares p50/p95 and
+  socket/transport counts for limits 1 vs 2; it is controlled local evidence,
+  not a claim about external production paths.
+- Successful `urltest.URLTest` samples are clamped to 1..65535 ms so a
+  sub-millisecond loopback probe never becomes `0` (which the group/history
+  convention reserves for failure/unknown); failures still return 0.
+
 ## Non-negotiable acceptance criteria
 
 - Every existing test passes **unchanged**, including the golden configs: this

@@ -50,7 +50,13 @@ const uuid = "4ce58870-27d3-489b-87a0-3109db4fb919"
 
 func TestGRPCMaxTransports(t *testing.T) {
 	const base = "vless://" + uuid + "@example.org:443?type=grpc"
-	for _, value := range []string{"1", "2", "4"} {
+	// Omitted -> singctl's bounded adaptive default (2), not vendored 0/1.
+	p := mustParse(t, base)
+	data, err := json.Marshal(buildTransport(p.Params.(Params).Transport))
+	if err != nil || !bytes.Contains(data, []byte(`"max_transports":2`)) {
+		t.Errorf("omitted grpcMaxTransports should render bounded default 2: %s (err %v)", data, err)
+	}
+	for _, value := range []string{"1", "2", "3", "4"} {
 		p := mustParse(t, base+"&grpcMaxTransports="+value)
 		data, err := json.Marshal(buildTransport(p.Params.(Params).Transport))
 		if err != nil || !bytes.Contains(data, []byte(`"max_transports":`+value)) {
@@ -62,11 +68,49 @@ func TestGRPCMaxTransports(t *testing.T) {
 			t.Errorf("accepted grpcMaxTransports=%q", invalid)
 		}
 	}
-	for _, link := range []string{base, "vless://" + uuid + "@example.org:443?type=ws&grpcMaxTransports=2"} {
+	for _, link := range []string{"vless://" + uuid + "@example.org:443?type=ws", "vless://" + uuid + "@example.org:443?type=ws&grpcMaxTransports=2"} {
 		p := mustParse(t, link)
 		data, err := json.Marshal(buildTransport(p.Params.(Params).Transport))
 		if err != nil || bytes.Contains(data, []byte("max_transports")) {
 			t.Errorf("unexpected config %s (err %v)", data, err)
+		}
+	}
+}
+
+func TestGRPCMaxTransportsRoundTripAndOptOut(t *testing.T) {
+	const base = "vless://" + uuid + "@example.org:443?type=grpc&serviceName=svc"
+	for _, tc := range []struct {
+		raw  string
+		want uint8
+	}{
+		{base + "#name", DefaultGRPCMaxTransports},
+		{base + "&grpcMaxTransports=1#name", 1},
+		{base + "&grpcMaxTransports=4#name", 4},
+	} {
+		p := mustParse(t, tc.raw)
+		tr := p.Params.(Params).Transport
+		// Parsing keeps "omitted" distinct from explicit values; rendering
+		// applies the bounded default.
+		limit := tr.MaxTransports
+		if limit == 0 {
+			limit = DefaultGRPCMaxTransports
+		}
+		if limit != tc.want {
+			t.Errorf("%s: effective limit = %d, want %d", tc.raw, limit, tc.want)
+		}
+		renamed, err := New().SetLabel(tc.raw, "renamed")
+		if err != nil {
+			t.Fatalf("SetLabel(%q): %v", tc.raw, err)
+		}
+		roundTrip, err := New().Parse(renamed)
+		if err != nil {
+			t.Fatalf("Parse(renamed %q): %v", renamed, err)
+		}
+		if roundTrip.Label != "renamed" || !reflect.DeepEqual(roundTrip.Params.(Params).Transport, p.Params.(Params).Transport) {
+			t.Errorf("round-trip changed transport for %s: %+v", tc.raw, roundTrip)
+		}
+		if !bytes.Contains([]byte(renamed), []byte("type=grpc")) {
+			t.Errorf("SetLabel lost transport query: %s", renamed)
 		}
 	}
 }

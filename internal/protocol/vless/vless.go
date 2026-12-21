@@ -121,9 +121,11 @@ type RealityParams struct {
 
 // TransportParams holds stream-transport settings.
 type TransportParams struct {
-	Type          TransportType
-	ServiceName   string   // grpc
-	MaxTransports uint8    // grpc, zero preserves the default
+	Type        TransportType
+	ServiceName string // grpc
+	// MaxTransports grpc, zero means omitted (singctl renders the bounded
+	// adaptive default below; the vendored unconfigured default stays 1).
+	MaxTransports uint8
 	Path          string   // ws / http / xhttp
 	Host          []string // ws / http / xhttp Host header
 	HeaderType    string
@@ -400,12 +402,22 @@ func tlsCfg(sec SecurityType, tp TLSParams, rp RealityParams) *singbox.TLS {
 	return tls
 }
 
+// DefaultGRPCMaxTransports is the singctl default for VLESS gRPC links that
+// omit grpcMaxTransports: bounded adaptive two-transport isolation so a small
+// request can use a second HTTP/2 connection while a long stream occupies the
+// first. Explicit grpcMaxTransports=1 opts out; values 1..4 are preserved.
+const DefaultGRPCMaxTransports uint8 = 2
+
 // buildTransport builds the shared stream-transport block from Transport
 // params. TCP (and anything unrecognised) carries no transport block.
 func buildTransport(tp TransportParams) *singbox.Transport {
 	switch tp.Type {
 	case TransportGRPC:
-		return &singbox.Transport{Type: "grpc", ServiceName: tp.ServiceName, MaxTransports: tp.MaxTransports}
+		limit := tp.MaxTransports
+		if limit == 0 {
+			limit = DefaultGRPCMaxTransports
+		}
+		return &singbox.Transport{Type: "grpc", ServiceName: tp.ServiceName, MaxTransports: limit}
 	case TransportWS:
 		t := &singbox.Transport{Type: "ws", Path: tp.Path}
 		if len(tp.Host) > 0 {

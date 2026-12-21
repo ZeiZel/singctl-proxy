@@ -32,6 +32,9 @@ struct DashboardScreen: View {
             VStack(alignment: .leading, spacing: Spacing.cardGap) {
                 SectionHeader(title: "Dashboard", subtitle: "Routing and live traffic") {
                     HStack(spacing: Spacing.sm) {
+                        if store.status.protectionActive {
+                            Badge(text: "Blocking (best effort)", tone: .danger, dot: true)
+                        }
                         if store.status.ciscoActive {
                             Badge(text: "Cisco active", tone: .warn, dot: true)
                         }
@@ -50,6 +53,9 @@ struct DashboardScreen: View {
 
                 if !store.daemonRunning {
                     offlineBanner
+                }
+                if store.daemonRunning, !store.status.warning.isEmpty {
+                    safetyWarningBanner(store.status.warning)
                 }
 
                 routingCard
@@ -79,6 +85,26 @@ struct DashboardScreen: View {
         .overlay(
             RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                 .strokeBorder(Color.sBorder, lineWidth: 1)
+        )
+    }
+
+    private func safetyWarningBanner(_ warning: String) -> some View {
+        HStack(alignment: .top, spacing: Spacing.sm) {
+            Image(systemName: store.status.protectionActive
+                  ? "exclamationmark.shield.fill" : "exclamationmark.triangle.fill")
+                .foregroundStyle(Color.sDanger)
+            Text(warning)
+                .font(.appSecondary.weight(.medium))
+                .foregroundStyle(Color.sDanger)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(Color.sPanel, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(Color.sDanger.opacity(0.45), lineWidth: 1)
         )
     }
 
@@ -139,7 +165,7 @@ struct DashboardScreen: View {
             SegmentedControl(
                 options: modeOptions,
                 selection: modeBinding,
-                disabled: isApplyingMode || store.hasPendingModeChange
+                disabled: isApplyingMode || store.hasPendingModeChange || modePresentation.blocksModeChange
             )
         }
     }
@@ -183,6 +209,12 @@ struct DashboardScreen: View {
             return "wifi.slash"
         case .switching:
             return "arrow.triangle.2.circlepath"
+        case .stopping:
+            return "arrow.triangle.2.circlepath"
+        case .protecting:
+            return "exclamationmark.shield.fill"
+        case .vpnLost:
+            return "exclamationmark.triangle.fill"
         case .unknown:
             return "questionmark.circle"
         case .active(let mode):
@@ -198,8 +230,10 @@ struct DashboardScreen: View {
         switch modePresentation {
         case .offline, .unknown:
             return .sTextDim
-        case .switching:
+        case .switching, .stopping:
             return .sWarn
+        case .protecting, .vpnLost:
+            return .sDanger
         case .active(let mode):
             switch mode {
             case "vpn": return .sOk
@@ -296,7 +330,9 @@ struct DashboardScreen: View {
             return ("Unavailable", .dim)
         case .switching:
             return ("Updating…", .warn)
-        case .unknown:
+        case .stopping:
+            return ("Stopping…", .warn)
+        case .protecting, .vpnLost, .unknown:
             return ("Unavailable", .dim)
         case .active:
             guard let row = selectedLatencyRow else { return nil }
@@ -323,7 +359,9 @@ struct DashboardScreen: View {
             return ("Stale · offline", .dim)
         case .switching:
             return ("Updating…", .warn)
-        case .unknown:
+        case .stopping:
+            return ("Stopping…", .warn)
+        case .protecting, .vpnLost, .unknown:
             return ("Stale", .dim)
         case .active:
             return nil

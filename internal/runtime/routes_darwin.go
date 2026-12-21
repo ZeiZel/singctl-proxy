@@ -11,8 +11,10 @@ import (
 )
 
 // OSRouteController cleans up orphan forwarder TUN devices left by a crashed
-// previous run. It destroys ONLY devices carrying our 198.18.0.x address — never
-// Cisco. Requires root; best-effort (never blocks startup on failure).
+// previous run. It destroys ONLY a single numeric utun device carrying BOTH the
+// exact configured IPv4 and IPv6 addresses (see OrphanTunDevices) — never Cisco
+// or prefix-sharing foreign tunnels. No global route deletes / pf. Requires
+// root; best-effort (never blocks startup on failure).
 type OSRouteController struct{}
 
 func NewOSRouteController() OSRouteController { return OSRouteController{} }
@@ -24,8 +26,9 @@ func (OSRouteController) CleanupOrphans() error {
 	if err != nil {
 		return nil
 	}
-	// Destroy our leaked TUN devices AND delete their override routes — but only
-	// when such a device is actually present (cleanupCommands returns nil otherwise).
+	// Destroy our leaked TUN device only when ownership is unambiguous
+	// (cleanupCommands returns nil otherwise); attached routes are left to the
+	// kernel when the app-owned interface is destroyed.
 	for _, argv := range cleanupCommands(netstate.ParseIfconfig(out), netstate.OurTunAddrPrefix) {
 		_ = exec.CommandContext(ctx, argv[0], argv[1:]...).Run()
 	}

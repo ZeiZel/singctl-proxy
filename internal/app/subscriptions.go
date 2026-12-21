@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"singctl/internal/runtime"
 	"singctl/internal/sub"
 )
 
@@ -300,6 +301,12 @@ func (e *Executor) Reload(ctx context.Context) error { return e.applyEffective(c
 // keys and no subscription servers. Shared by the "removed the last key" path
 // and by applyEffective, so both leave exactly the same state behind.
 func (e *Executor) clearLinks(ctx context.Context) error {
+	if old := e.manager(); old != nil {
+		switch st := old.State(); st {
+		case runtime.StateStopping, runtime.StateProtecting, runtime.StateVPNLost:
+			return fmt.Errorf("cannot clear configuration while VPN is %s — retry VPN or switch Off first", st)
+		}
+	}
 	if err := e.Stop(ctx); err != nil {
 		return err
 	}

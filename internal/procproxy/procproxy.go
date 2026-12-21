@@ -1,10 +1,9 @@
 // Package procproxy routes the traffic of selected processes through the local
-// proxy. On Linux it does real per-PID interception with cgroup v2 + nftables
-// fwmark policy routing (no env needed, works for already-running PIDs). On other
-// platforms it falls back to launching a child with proxy environment variables
-// injected (env-aware apps only, launched processes only). The privileged Linux
-// paths shell out to nft/ip/cgroupfs (mirroring the codebase's netstate style);
-// the pure argv/env builders are unit-tested.
+// proxy. On macOS this is done by the system-extension router (bundle ID, whole
+// app network stack). Other platforms use the env-injection fallback: launching
+// a child with proxy environment variables (env-aware apps only, launched
+// processes only); per-PID routing of existing processes is unsupported. The
+// pure argv/env builders are unit-tested.
 package procproxy
 
 import (
@@ -14,22 +13,21 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // Router routes selected processes through the proxy. Implementations are
-// platform-specific (see NewRouter). On Linux AddPID does real per-PID
-// interception; off Linux it restarts the process in proxy mode (env injection).
+// platform-specific (see NewRouter). On macOS it drives the system extension;
+// the env-injection fallback restarts the process in proxy mode.
 type Router interface {
 	// AddPID routes an already-running process's traffic through the proxy
-	// (Linux), or restarts it in proxy mode (other platforms).
+	// (macOS system extension), or restarts it in proxy mode (fallback).
 	AddPID(ctx context.Context, pid int) error
 	// RemovePID stops routing a process.
 	RemovePID(ctx context.Context, pid int) error
-	// Unroute stops proxying a process the way the platform allows: on Linux it
-	// removes the PID from the cgroup (the process keeps running, direct); on
-	// platforms where proxying is env-injection (macOS) it can't be undone, so it
-	// terminates the process instead.
+	// Unroute stops proxying a process the way the platform allows: on macOS
+	// the system extension stops capture (the process keeps running); where
+	// proxying is env-injection it can't be undone, so it terminates the
+	// process instead.
 	Unroute(ctx context.Context, pid int) error
 	// Kill terminates a proxied process (best-effort SIGTERM).
 	Kill(ctx context.Context, pid int) error
@@ -62,13 +60,8 @@ type BundleRouter interface {
 
 // Config tunes the router. The zero value is filled with defaults by withDefaults.
 type Config struct {
-	SocksAddr  string // local SOCKS proxy "host:port"
-	HTTPAddr   string // local HTTP proxy "host:port"
-	Gateway    string // Linux: nexthop the marked traffic is routed via (the TUN address)
-	Mark       int    // Linux: fwmark for the routed cgroup
-	Table      int    // Linux: policy-routing table id
-	CgroupRoot string // Linux: cgroup v2 mount (default /sys/fs/cgroup)
-	CgroupName string // Linux: cgroup leaf name
+	SocksAddr string // local SOCKS proxy "host:port"
+	HTTPAddr  string // local HTTP proxy "host:port"
 
 	// LaunchUser, when non-nil, is the unprivileged user that launched children
 	// should run as. singctl runs as root (sudo) to manage the TUN/routes, but
@@ -134,16 +127,10 @@ next:
 	return out
 }
 
-// Default values mirror the proxy's historical ports and the forwarder TUN
-// address (198.18.0.1/30, decision D7).
+// Default values mirror the proxy's historical local listen ports.
 const (
-	defaultSocksAddr  = "127.0.0.1:1080"
-	defaultHTTPAddr   = "127.0.0.1:2080"
-	defaultGateway    = "198.18.0.1"
-	defaultMark       = 0x1c9 // 457
-	defaultTable      = 0x1c9
-	defaultCgroupRoot = "/sys/fs/cgroup"
-	defaultCgroupName = "singctl-proxy"
+	defaultSocksAddr = "127.0.0.1:1080"
+	defaultHTTPAddr  = "127.0.0.1:2080"
 )
 
 func (c Config) withDefaults() Config {
@@ -152,21 +139,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.HTTPAddr == "" {
 		c.HTTPAddr = defaultHTTPAddr
-	}
-	if c.Gateway == "" {
-		c.Gateway = defaultGateway
-	}
-	if c.Mark == 0 {
-		c.Mark = defaultMark
-	}
-	if c.Table == 0 {
-		c.Table = defaultTable
-	}
-	if c.CgroupRoot == "" {
-		c.CgroupRoot = defaultCgroupRoot
-	}
-	if c.CgroupName == "" {
-		c.CgroupName = defaultCgroupName
 	}
 	return c
 }
@@ -287,7 +259,8 @@ func restartPID(ctx context.Context, pid int, launch func(context.Context, []str
 	return launch(ctx, argv)
 }
 
-// terminate sends SIGTERM to a single PID (best-effort). pid must be > 0: a
+// terminate asks a single PID to exit (best-effort); the platform adapter
+// picks SIGTERM on Unix or process termination on Windows. pid must be > 0: a
 // non-positive pid would signal the whole process group (killing singctl).
 func terminate(pid int) error {
 	if pid <= 0 {
@@ -297,13 +270,13 @@ func terminate(pid int) error {
 	if err != nil {
 		return err
 	}
-	return p.Signal(syscall.SIGTERM)
+	return terminateProcess(p)
 }
 
-// envRouter is the fallback used on non-Linux platforms (e.g. macOS): there is no
-// kernel per-PID interception, so routing a selected process means RESTARTING it
-// in proxy mode (recover its argv, terminate it, relaunch with proxy env), and
-// Launch starts a new child with proxy env.
+// envRouter is the fallback used off macOS: there is no native per-PID
+// interception, so routing a selected process means RESTARTING it in proxy mode
+// (recover its argv, terminate it, relaunch with proxy env), and Launch starts a
+// new child with proxy env.
 type envRouter struct {
 	cfg Config
 	mu  muList
@@ -312,18 +285,18 @@ type envRouter struct {
 func newEnvRouter(cfg Config) *envRouter { return &envRouter{cfg: cfg.withDefaults()} }
 
 // AddPID restarts the process in proxy mode (the only way to route an existing
-// process off Linux).
+// process in the fallback).
 func (r *envRouter) AddPID(ctx context.Context, pid int) error {
 	_, err := restartPID(ctx, pid, r.Launch)
 	return err
 }
 
-// RemovePID is a no-op off Linux: a restarted process can't be cleanly un-routed.
+// RemovePID is a no-op in the fallback: a restarted process can't be cleanly un-routed.
 func (r *envRouter) RemovePID(context.Context, int) error { return nil }
 func (r *envRouter) Cleanup() error                       { return nil }
 func (r *envRouter) ListRouted() []int                    { return r.mu.list() }
 
-// Unroute off Linux can't detach env-proxying, so it terminates the process.
+// Unroute in the fallback can't detach env-proxying, so it terminates the process.
 func (r *envRouter) Unroute(_ context.Context, pid int) error {
 	r.mu.remove(pid)
 	return terminate(pid)

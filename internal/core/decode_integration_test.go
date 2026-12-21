@@ -8,6 +8,7 @@ package core
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	box "github.com/sagernet/sing-box"
@@ -72,6 +73,21 @@ func startInstance(t *testing.T, data []byte) {
 		t.Fatalf("sing-box failed to START (this is the real 'proxy won't start'):\n%s\nerror: %v", data, err)
 	}
 	_ = inst.Close()
+}
+
+// TestDecodeOptions_BlockingTUNConfig validates the opt-in fail-closed
+// emergency blocking config against the real tagged sing-box schema/box.New.
+// It deliberately never calls Start(), so no TUN is created and no route or
+// network state is touched.
+func TestDecodeOptions_BlockingTUNConfig(t *testing.T) {
+	data, err := singbox.MarshalIndented(singbox.GenerateBlockingConfig())
+	if err != nil {
+		t.Fatalf("marshal blocking config: %v", err)
+	}
+	if !strings.Contains(string(data), `"type": "block"`) || !strings.Contains(string(data), `"strict_route": true`) {
+		t.Fatalf("blocking config missing strict block shape:\n%s", data)
+	}
+	decodeOptions(t, data)
 }
 
 func TestDecodeOptions_GRPCMaxTransports(t *testing.T) {

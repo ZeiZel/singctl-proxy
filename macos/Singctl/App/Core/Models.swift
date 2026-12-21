@@ -29,6 +29,9 @@ struct DaemonStatus: Codable, Equatable {
     var physIface: String
     var netextSupported: Bool
     var netextAvailable: Bool
+    var warning: String
+    var protectionActive: Bool
+    var vpnFailClosed: Bool
 
     private enum CodingKeys: String, CodingKey {
         case pid
@@ -39,6 +42,9 @@ struct DaemonStatus: Codable, Equatable {
         case physIface = "phys_iface"
         case netextSupported = "netext_supported"
         case netextAvailable = "netext_available"
+        case warning
+        case protectionActive = "protection_active"
+        case vpnFailClosed = "vpn_fail_closed"
     }
 
     /// The Go fields are all `omitempty`, so a reply may omit any of them.
@@ -53,11 +59,15 @@ struct DaemonStatus: Codable, Equatable {
         physIface = try c.decodeIfPresent(String.self, forKey: .physIface) ?? ""
         netextSupported = try c.decodeIfPresent(Bool.self, forKey: .netextSupported) ?? false
         netextAvailable = try c.decodeIfPresent(Bool.self, forKey: .netextAvailable) ?? false
+        warning = try c.decodeIfPresent(String.self, forKey: .warning) ?? ""
+        protectionActive = try c.decodeIfPresent(Bool.self, forKey: .protectionActive) ?? false
+        vpnFailClosed = try c.decodeIfPresent(Bool.self, forKey: .vpnFailClosed) ?? false
     }
 
     init(
         pid: Int, mode: String, startedAt: String, ciscoActive: Bool, proxyBypass: Bool,
-        physIface: String, netextSupported: Bool, netextAvailable: Bool
+        physIface: String, netextSupported: Bool, netextAvailable: Bool,
+        warning: String = "", protectionActive: Bool = false, vpnFailClosed: Bool = false
     ) {
         self.pid = pid
         self.mode = mode
@@ -67,6 +77,9 @@ struct DaemonStatus: Codable, Equatable {
         self.physIface = physIface
         self.netextSupported = netextSupported
         self.netextAvailable = netextAvailable
+        self.warning = warning
+        self.protectionActive = protectionActive
+        self.vpnFailClosed = vpnFailClosed
     }
 
     static let empty = DaemonStatus(
@@ -139,6 +152,10 @@ struct Settings: Codable, Equatable {
     /// synthesized `decodeIfPresent`) against an older daemon build that
     /// doesn't yet send the key, and is simply omitted on encode when unset.
     var autostartMode: String?
+    /// Opt-in emergency fail-closed VPN loss protection (macOS daemon build).
+    /// `nil` decodes cleanly against an older daemon and is omitted on encode
+    /// so older peers leave the preference unchanged.
+    var vpnFailClosed: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case socksPort = "SocksPort"
@@ -149,6 +166,7 @@ struct Settings: Codable, Equatable {
         case urlTestTolerance = "URLTestTolerance"
         case saveProfile = "SaveProfile"
         case autostartMode = "AutostartMode"
+        case vpnFailClosed = "VPNFailClosed"
     }
 }
 

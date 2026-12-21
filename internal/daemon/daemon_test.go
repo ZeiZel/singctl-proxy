@@ -41,3 +41,13 @@ func TestBuildArgs_NoClash(t *testing.T) {
 		t.Error("--no-clash-api must suppress --clash-api")
 	}
 }
+
+func TestBuildArgs_VPNFailClosed(t *testing.T) {
+	if a := argString(BuildArgs(Config{Mode: "proxy"})); strings.Contains(a, "--vpn-fail-closed") {
+		t.Errorf("default argv must not opt into fail-closed: %q", a)
+	}
+	a := argString(BuildArgs(Config{Mode: "vpn", VPNFailClosed: true}))
+	if !strings.Contains(a, " --vpn-fail-closed ") {
+		t.Errorf("expected --vpn-fail-closed, got %q", a)
+	}
+}

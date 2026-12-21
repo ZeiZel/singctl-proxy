@@ -8,13 +8,16 @@ package notify
 
 import "fmt"
 
-// RunMode is the user-facing running state (OFF/PROXY/VPN).
+// RunMode is the user-facing running state (OFF/PROXY/VPN/STOPPING/PROTECTING).
 type RunMode int
 
 const (
 	RunOff RunMode = iota
 	RunProxy
 	RunVPN
+	RunStopping
+	RunProtecting
+	RunVPNLost
 )
 
 func (m RunMode) String() string {
@@ -23,6 +26,12 @@ func (m RunMode) String() string {
 		return "PROXY"
 	case RunVPN:
 		return "VPN"
+	case RunStopping:
+		return "STOPPING"
+	case RunProtecting:
+		return "PROTECTING"
+	case RunVPNLost:
+		return "VPN-LOST"
 	default:
 		return "OFF"
 	}
@@ -116,6 +125,14 @@ type Settings struct {
 	// item 2) — this is what a fresh install's LaunchDaemon now relies on
 	// instead of a hardcoded --vpn flag in its plist.
 	AutostartMode string
+	// VPNFailClosed is the opt-in macOS VPN safety preference. A nil pointer
+	// from an older client means "leave unchanged"; explicit true/false updates
+	// the persisted preference. When enabled, an unexpected loss of our own
+	// forwarder TUN starts an isolated best-effort blocking TUN instead of
+	// silently falling back to ordinary proxy mode. It only affects packets
+	// that reach that TUN; it does not guarantee all traffic/DNS coverage and
+	// stops if singctl itself dies.
+	VPNFailClosed *bool `json:"VPNFailClosed,omitempty"`
 }
 
 // ProcInfo is one application for the per-process routing picker/wire format

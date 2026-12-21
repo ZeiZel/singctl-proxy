@@ -22,13 +22,20 @@ store-credentials`.
 
 ```sh
 make build-macos
+lipo -create bin/singctl-darwin-arm64 bin/singctl-darwin-amd64 -output bin/singctl-universal
 make app-macos DEVELOPMENT_TEAM=S3UCF4USYC
-make pkg-macos PKG_VERSION=x.y.z CLI_BIN=bin/singctl-darwin-arm64
+make pkg-macos PKG_VERSION=x.y.z CLI_BIN=bin/singctl-universal
 ```
 
-`app-macos` подписывает приложение и встроенное System Extension. `pkg-macos`
-проверяет подпись приложения, подписывает CLI с App Group entitlement и при
-наличии notarization credentials выполняет notarization/stapling.
+`build-macos` собирает обе CGO-срезы (`arm64` и `amd64`) с релизными тегами;
+`lipo` объединяет их в отдельный универсальный `bin/singctl-universal` до подписи (он не конфликтует с тонким `bin/singctl` от `make build`). `app-macos`
+собирает универсальные (`arm64 + x86_64`) приложение и встроенное
+System Extension. `pkg-macos` получает универсальный CLI через `CLI_BIN` (по умолчанию `bin/singctl-universal`), проверяет универсальность CLI, приложения и
+расширения, подписывает CLI с App Group entitlement уже после `lipo` и при
+наличии notarization credentials выполняет notarization/stapling. Полный
+сценарий `make release-macos RELEASE_VERSION=x.y.z` дополнительно проверяет
+обе тонкие срезы CLI (включая извлечённый из `.pkg`) через `lipo -thin` и
+`go version -m`.
 
 ## CI и установка
 

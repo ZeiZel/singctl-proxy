@@ -292,7 +292,7 @@ func runControlCommand(c *cli) int {
 			ports := proxyPorts(c)
 			sc, foreign := portHolders(ports)
 			for _, pid := range sc {
-				if err := syscall.Kill(pid, syscall.SIGTERM); err == nil {
+				if err := stopOrphanPID(pid); err == nil {
 					fmt.Printf("singctl: stopped process PID %d (was holding the port)\n", pid)
 					freed = true
 				}
@@ -331,6 +331,15 @@ func runControlCommand(c *cli) int {
 			return 1
 		}
 		fmt.Printf("singctl: PID %d, mode %s, started %s\n", st.PID, st.Mode, st.StartedAt)
+		if st.ProtectionActive {
+			fmt.Println("  VPN lost — best-effort blocking TUN is active (only packets reaching it are rejected)")
+		}
+		if st.Warning != "" {
+			fmt.Printf("  Warning: %s\n", st.Warning)
+		}
+		if st.VPNFailClosed {
+			fmt.Println("  Fail-closed on VPN loss: enabled")
+		}
 		if st.CiscoActive {
 			if st.ProxyBypass {
 				fmt.Printf("  Cisco: active — proxy is bypassing Cisco (egress via %s)\n", st.PhysIface)
@@ -394,6 +403,8 @@ func registerControl(srv *control.Server, executor *app.Executor, stop func(), s
 			PID: os.Getpid(), Mode: executor.StateLabel(), StartedAt: startedAt,
 			CiscoActive: cisco, ProxyBypass: bypass, PhysIface: phys,
 			NetextSupported: netext.Supported, NetextAvailable: netext.Cached(),
+			Warning: executor.Warning(), ProtectionActive: executor.ProtectionActive(),
+			VPNFailClosed: executor.VPNFailClosed(),
 		})
 		return string(data), nil
 	})
@@ -583,8 +594,8 @@ func registerControl(srv *control.Server, executor *app.Executor, stop func(), s
 		return string(data), nil
 	})
 	// PROC-*: per-process routing executed INSIDE the root daemon, so an
-	// unprivileged client (the GUI) can route/launch apps it could not touch
-	// itself (Linux cgroup/nftables need root). Launched children become the
+	// unprivileged client (the GUI) can drive the macOS system extension and
+	// launch apps it could not touch itself. Launched children become the
 	// daemon's, and their output flows through the console ring (CONSOLE-POLL).
 	srv.Handle("PROC-LIST", func(string) (string, error) {
 		rows, err := executor.ListProcesses(context.Background())
@@ -964,6 +975,18 @@ func main() {
 		if am, err := store.LoadAutostartMode(); err == nil {
 			_ = executor.SetAutostartMode(am)
 		}
+		if runtime.FailClosedSupported {
+			// Load the persisted preference into memory BEFORE installing the
+			// saver: startup must never rewrite the preference file (previously
+			// installing the saver first caused SetVPNFailClosed to save it on
+			// every start even when unchanged).
+			if fc, err := store.LoadVPNFailClosed(); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: load persisted VPN fail-closed preference:", err)
+			} else if err := executor.SetVPNFailClosed(fc); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: apply persisted VPN fail-closed preference:", err)
+			}
+			executor.SetVPNFailClosedSaver(store.SaveVPNFailClosed)
+		}
 
 		// Persisted system-proxy (PAC) config (F1b in docs/v2-spec.md): without
 		// this, a daemon restart leaves macOS pointed at a PAC URL from the
@@ -1021,6 +1044,14 @@ func main() {
 	if c.proxy.verbose {
 		executor.SetLogLevel("info") // opt back into verbose per-connection logging
 	}
+	if c.proxy.vpnFailClosed && runtime.FailClosedSupported {
+		// Explicit CLI opt-in: also persists when a config dir/store exists.
+		// A save error is reported (never silent) and leaves the live value
+		// unchanged per SetVPNFailClosed's semantics.
+		if err := executor.SetVPNFailClosed(true); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: VPN fail-closed preference not enabled (save failed):", err)
+		}
+	}
 
 	// --sub URLs are registered (and fetched once) before any mode starts. A
 	// failure here is a warning, not a fatal: the run may still be viable on
@@ -1076,7 +1107,7 @@ func main() {
 			ClashAddr: c.obs.clashAPI, ClashSecret: clashSecret,
 			URLTestURL: c.obs.urltestURL, URLTestInterval: c.obs.urltestInterval,
 			URLTestTolerance: c.obs.urltestTolerance, LogPath: logPath,
-			LockFile: instanceLock.File(),
+			LockFile: instanceLock.File(), VPNFailClosed: runtime.FailClosedSupported && executor.VPNFailClosed(),
 		}); err != nil {
 			fmt.Fprintln(os.Stderr, "error: start daemon:", err)
 			os.Exit(1)
@@ -1115,7 +1146,7 @@ func main() {
 	// Monitor: event-driven (PF_ROUTE) + 2s polling fallback, debounce 2.
 	monOut := make(chan monitor.Event, 16)
 	mon := monitor.New(detector, 2, executor.Mode, executor.ProxyBoundToPhysical, monOut)
-	mon.SetOnPoll(func(ns types.NetState) { executor.PushDisplay(ctx, ns) })
+	mon.SetOnPoll(func(ns types.NetState) { executor.OnPassiveObservation(ctx, ns) })
 
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()

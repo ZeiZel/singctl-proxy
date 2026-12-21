@@ -46,6 +46,15 @@ func (b ProfileConfigBuilder) ForwarderConfig() ([]byte, error) {
 	return singbox.MarshalIndented(cfg)
 }
 
+// BlockingConfig builds the isolated best-effort blocking TUN config (no
+// profiles/outbound routing; only packets sent into this TUN are dropped,
+// including DNS packets that reach it — no global/all-traffic guarantee).
+func (b ProfileConfigBuilder) BlockingConfig() ([]byte, error) {
+	cfg := singbox.GenerateBlockingConfig()
+	b.applyLog(&cfg)
+	return singbox.MarshalIndented(cfg)
+}
+
 func (b ProfileConfigBuilder) applyLog(cfg *singbox.Config) {
 	if cfg.Log == nil {
 		return

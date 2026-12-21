@@ -78,6 +78,14 @@ type Status struct {
 	// (systemextensionsctl "activated enabled").
 	NetextSupported bool `json:"netext_supported,omitempty"`
 	NetextAvailable bool `json:"netext_available,omitempty"`
+	// Safety status: StateLabel can be "stopping"/"vpn-lost"/"protecting";
+	// Warning is human-readable recovery guidance and ProtectionActive means
+	// the opt-in best-effort blocking TUN is active after VPN loss (only
+	// packets reaching it are rejected; no all-traffic/DNS or process-death
+	// guarantee).
+	Warning          string `json:"warning,omitempty"`
+	ProtectionActive bool   `json:"protection_active,omitempty"`
+	VPNFailClosed    bool   `json:"vpn_fail_closed,omitempty"`
 }
 
 // Traffic is the TRAFFIC payload: cumulative byte counters (running totals, not

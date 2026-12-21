@@ -68,7 +68,8 @@
         }
       },
       "transport": {
-        "type": "grpc"
+        "type": "grpc",
+        "max_transports": 2
       }
     },
     {

@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+// ErrUnsupported is returned on platforms without macOS `networksetup` /
+// SystemConfiguration support. The Manager may still hold/validate rules in
+// memory, but applying them never fakes success.
+var ErrUnsupported = errors.New("sysproxy: macOS system proxy is not supported on this platform")
+
 // Status is the daemon-facing snapshot the SYSPROXY-STATUS control command
 // returns.
 type Status struct {
@@ -112,6 +117,11 @@ func (m *Manager) Status() Status {
 // Apply validates rules before touching the network. While paused, stage
 // changes for the next start without pointing macOS at an absent listener.
 func (m *Manager) Apply(cfg Config) error {
+	// Check the injected implementation, not the build OS: unit tests inject
+	// portable fake NetworkSetup implementations on every platform.
+	if _, unsupported := m.ns.(interface{ unsupported() }); unsupported {
+		return ErrUnsupported
+	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}

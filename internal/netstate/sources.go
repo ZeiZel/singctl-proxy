@@ -29,6 +29,7 @@ type IfaceInfo struct {
 	PointToPoint bool
 	NoARP        bool
 	IPv4         []string
+	IPv6         []string
 }
 
 // RouteRow is one "default" row parsed from netstat -rn.

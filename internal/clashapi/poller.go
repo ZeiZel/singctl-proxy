@@ -20,7 +20,7 @@ type Sink struct {
 }
 
 // Poller periodically reads the Clash API and feeds a Sink. It enriches missing
-// process names via Resolve (e.g. a /proc source-port lookup on Linux) and logs
+// process names via Resolve (e.g. the macOS source-port lookup) and logs
 // each connection only once (deduped by connection ID).
 type Poller struct {
 	Client   *Client

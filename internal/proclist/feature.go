@@ -11,7 +11,7 @@ func FeatureDescriptor() feature.Descriptor {
 		Title:   "Process list",
 		Summary: "process picker for --route-pid / --restart-pid",
 		Doc: "Lists processes with network sockets (PID, local ports, name), " +
-			"making it easier to find the process to proxy. macOS uses lsof, " +
-			"Linux uses /proc.",
+			"making it easier to find the process to proxy. macOS uses lsof + ps; " +
+			"other platforms report unsupported.",
 	}
 }

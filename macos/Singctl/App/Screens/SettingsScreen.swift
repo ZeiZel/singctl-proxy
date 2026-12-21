@@ -21,6 +21,7 @@ struct SettingsScreen: View {
     @State private var urlTestInterval = ""
     @State private var urlTestToleranceText = ""
     @State private var saveProfile = false
+    @State private var vpnFailClosed = false
     @State private var isApplying = false
     @State private var applyMessage: String?
     @State private var applyIsError = false
@@ -227,6 +228,15 @@ struct SettingsScreen: View {
                 rowDivider
                 PillToggle("Save profile to disk", isOn: $saveProfile, sub: "Persist the generated sing-box profile.")
                     .padding(.vertical, 10)
+                #if !APPSTORE
+                rowDivider
+                PillToggle(
+                    "Best-effort blocking if VPN is lost",
+                    isOn: $vpnFailClosed,
+                    sub: "After detection of an unexpected VPN loss, send packets to an isolated blocking TUN instead of falling back to proxy mode. Only packets reaching it are rejected; no all-traffic/DNS guarantee and no protection if singctl stops."
+                )
+                .padding(.vertical, 10)
+                #endif
             }
             .disabled(appliedSettings == nil || isApplying || isResetting)
         }
@@ -564,6 +574,7 @@ struct SettingsScreen: View {
         urlTestInterval = settings.urlTestInterval
         urlTestToleranceText = String(settings.urlTestTolerance)
         saveProfile = settings.saveProfile
+        vpnFailClosed = settings.vpnFailClosed ?? false
     }
 
     private func buildSettings() -> Settings? {
@@ -576,7 +587,8 @@ struct SettingsScreen: View {
         return Settings(
             socksPort: socks, clashEnabled: clashEnabled, clashAddr: clashAddr,
             urlTestURL: urlTestURL, urlTestInterval: urlTestInterval,
-            urlTestTolerance: tolerance, saveProfile: saveProfile, autostartMode: autostartMode
+            urlTestTolerance: tolerance, saveProfile: saveProfile, autostartMode: autostartMode,
+            vpnFailClosed: vpnFailClosed
         )
     }
 
@@ -614,6 +626,7 @@ struct SettingsScreen: View {
         urlTestInterval = "3m"
         urlTestToleranceText = "50"
         saveProfile = false
+        vpnFailClosed = false
         isResetting = true
         Task {
             defer { isResetting = false }
