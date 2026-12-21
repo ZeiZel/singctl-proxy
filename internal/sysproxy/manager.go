@@ -3,8 +3,11 @@ package sysproxy
 import (
 	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Status is the daemon-facing snapshot the SYSPROXY-STATUS control command
@@ -35,6 +38,10 @@ type Manager struct {
 
 	mu  sync.Mutex
 	cfg Config
+	// Keep the desired rules separate from the network state we own.
+	previous *State // pre-activation settings, preserved through live edits
+	paused   bool   // the runtime has no local listeners
+	released *State // detect user changes between Off and the next start
 }
 
 // NewManager returns a Manager backed by ns, starting from DefaultConfig()
@@ -56,8 +63,7 @@ func (m *Manager) WithPortDiagnostics(diag PortDiagnostics) *Manager {
 	return m
 }
 
-// Config returns the currently-applied (or, before the first Apply,
-// default) config.
+// Config returns the desired rules, including while the runtime is off.
 func (m *Manager) Config() Config {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -79,7 +85,12 @@ func (m *Manager) ConfigINI() []byte {
 // Status reports the current mode/service/PAC state — the SYSPROXY-STATUS
 // payload.
 func (m *Manager) Status() Status {
-	cfg := m.Config()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cfg := m.cfg
+	if m.paused || cfg.Mode == ModeOff {
+		return Status{Mode: ModeOff, Service: cfg.Service}
+	}
 	count := len(normalizeDomains(cfg.Proxy))
 	if cfg.Mode == ModeExclude {
 		count = len(normalizeDomains(cfg.Direct))
@@ -93,13 +104,8 @@ func (m *Manager) Status() Status {
 	}
 }
 
-// Apply validates cfg and, only if it's valid, makes it the live system
-// proxy configuration: ModeOff disables both the automatic (PAC) and manual
-// web proxy on cfg.Service; ModeInclude/ModeExclude generate and serve the
-// matching PAC and point cfg.Service's Automatic Proxy Configuration at it.
-// An invalid cfg is rejected before anything is touched — neither the
-// NetworkSetup port nor the PAC server sees a call, and the previously
-// applied config remains live.
+// Apply validates rules before touching the network. While paused, stage
+// changes for the next start without pointing macOS at an absent listener.
 func (m *Manager) Apply(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -108,28 +114,24 @@ func (m *Manager) Apply(cfg Config) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if m.paused {
+		m.cfg = cfg
+		m.released = nil
+		return nil
+	}
+	return m.applyLocked(cfg)
+}
+
+func (m *Manager) applyLocked(cfg Config) error {
 	switch cfg.Mode {
 	case ModeOff:
-		// All three calls run regardless of order/failure of the others: a
-		// half-applied "off" (PAC still pointed at, or a stale bypass list
-		// left in place, say, but manual proxy cleared) is exactly the
-		// confusing state this exists to prevent, so report whichever fails
-		// rather than silently skipping the rest.
-		services := []string{cfg.Service}
-		if m.cfg.Mode != ModeOff && m.cfg.Service != cfg.Service {
-			// The request may carry a newly selected service. Also disable the
-			// service that this Manager previously owned before stopping the
-			// shared PAC server, otherwise it would retain a dead PAC URL.
-			services = append(services, m.cfg.Service)
-		}
-		for _, service := range services {
-			if err := m.disableService(service); err != nil {
-				return err
-			}
+		if _, err := m.releaseLocked(); err != nil {
+			return err
 		}
 		if err := m.server.close(); err != nil {
 			return fmt.Errorf("sysproxy: stop pac server: %w", err)
 		}
+		m.previous = nil
 	case ModeInclude, ModeExclude:
 		pac, err := GeneratePAC(cfg)
 		if err != nil {
@@ -154,104 +156,216 @@ func (m *Manager) Apply(cfg Config) error {
 			cfg.PACPort = 0
 		}
 		newURL := m.server.candidateURL(candidate)
-		rollback := func(cause error) error {
+		before, err := m.ns.Status(cfg.Service)
+		if err != nil {
 			m.server.abort(candidate)
-			var restoreErr error
-			if m.cfg.Mode != ModeOff {
-				if cfg.Service != m.cfg.Service {
-					restoreErr = m.disableService(cfg.Service)
-				}
-				if restoreErr == nil {
-					restoreErr = m.ns.SetAutoProxyURL(m.cfg.Service, m.server.url())
-				}
-				if restoreErr == nil {
-					restoreErr = m.ns.SetBypassDomains(m.cfg.Service, bypassDomainsFor(m.cfg.Direct))
-				}
-			} else {
-				restoreErr = m.disableService(cfg.Service)
-			}
+			return fmt.Errorf("sysproxy: read settings before applying PAC: %w", err)
+		}
+		rollback := func(cause error) error {
+			restoreErr := m.restoreSettings(cfg.Service, before)
+			m.server.abort(candidate)
 			if restoreErr != nil {
 				return fmt.Errorf("%w (rollback failed: %v)", cause, restoreErr)
 			}
 			return cause
 		}
-		// PAC and the manual proxy fields must not overlap (mirrors
-		// `make proxy-on`/`proxy-pac`'s -setwebproxystate/-setsecurewebproxystate
-		// off before -setautoproxyurl).
-		if err := m.ns.DisableWebProxy(cfg.Service); err != nil {
-			return rollback(fmt.Errorf("sysproxy: disable manual web proxy: %w", err))
+		active := State{AutoProxyEnabled: true, AutoProxyURL: newURL,
+			BypassDomains: bypassDomainsFor(cfg.Direct)}
+		if err := m.activate(cfg.Service, active); err != nil {
+			return rollback(err)
 		}
-		if err := m.ns.SetAutoProxyURL(cfg.Service, newURL); err != nil {
-			return rollback(fmt.Errorf("sysproxy: set auto proxy url: %w", err))
-		}
-		// Belt-and-suspenders on top of the PAC's own DIRECT rules (see
-		// NetworkSetup.SetBypassDomains) — mirrors `make proxy-on`/
-		// `proxy-pac`'s -setproxybypassdomains. Only the domain/glob-shaped
-		// Direct entries apply: macOS bypass lists take hosts/domains, not
-		// CIDRs.
-		if err := m.ns.SetBypassDomains(cfg.Service, bypassDomainsFor(cfg.Direct)); err != nil {
-			return rollback(fmt.Errorf("sysproxy: set bypass domains: %w", err))
-		}
-		if m.cfg.Mode != ModeOff && m.cfg.Service != cfg.Service {
-			if err := m.disableService(m.cfg.Service); err != nil {
+		if m.previous != nil && m.cfg.Service != cfg.Service {
+			if _, err := m.releaseLocked(); err != nil {
 				return rollback(err)
 			}
+		}
+		if m.previous == nil || m.cfg.Service != cfg.Service || before.AutoProxyURL != m.server.url() {
+			m.previous = &before
 		}
 		m.server.commit(candidate, []byte(pac))
 	}
 
 	m.cfg = cfg
+	m.released = nil
 	return nil
 }
 
-func (m *Manager) disableService(service string) error {
-	if err := m.ns.DisableAutoProxy(service); err != nil {
-		return fmt.Errorf("sysproxy: disable auto proxy: %w", err)
+// The macOS shipping build edits just the Proxies dictionary. Applying the
+// entire service using networksetup resets temporary DNS supplied by VPNs.
+type proxyStateWriter interface {
+	SetProxyState(service string, state State) error
+}
+
+func (m *Manager) activate(service string, state State) error {
+	if writer, ok := m.ns.(proxyStateWriter); ok {
+		return writer.SetProxyState(service, state)
 	}
 	if err := m.ns.DisableWebProxy(service); err != nil {
-		return fmt.Errorf("sysproxy: disable web proxy: %w", err)
+		return fmt.Errorf("sysproxy: disable manual web proxy: %w", err)
 	}
-	if err := m.ns.SetBypassDomains(service, nil); err != nil {
-		return fmt.Errorf("sysproxy: clear bypass domains: %w", err)
+	if err := m.ns.SetAutoProxyURL(service, state.AutoProxyURL); err != nil {
+		return fmt.Errorf("sysproxy: set auto proxy url: %w", err)
+	}
+	if err := m.ns.SetBypassDomains(service, state.BypassDomains); err != nil {
+		return fmt.Errorf("sysproxy: set bypass domains: %w", err)
 	}
 	return nil
 }
 
-// Restore re-applies a previously persisted Config after a daemon restart
-// (F1b in docs/v2-spec.md) — bringing the PAC server back up and pointing
-// `networksetup` at it again, since neither survives the process exiting.
-//
-// ModeOff is special-cased and does NOT go through Apply: F1b item 4
-// requires that a persisted mode = off config "restores nothing and touches
-// no system state" — a user who explicitly turned the proxy off must not
-// have Apply's ModeOff branch call DisableAutoProxy/DisableWebProxy/
-// SetBypassDomains against NetworkSetup on their behalf again next boot. The
-// Manager simply adopts cfg as its in-memory state, matching the same
-// zero-touch guarantee NewManager's own DefaultConfig gives a fresh Manager.
-//
-// Any other mode goes through the ordinary Apply path. That is deliberate,
-// not a shortcut: Apply's ModeInclude/ModeExclude branch calls
-// m.server.ensure(cfg.PACPort), and PACPort == 0 (the default — see F1) means
-// "let the OS assign a fresh ephemeral port," so re-Applying the exact
-// persisted Config already binds a NEW port this run and calls
-// SetAutoProxyURL with the URL that new port actually produced — never the
-// one recorded in the stored config (Config.PACPort's doc comment is explicit
-// that field is never authoritative; the bound port only ever lives in
-// Manager.Status().PACURL). A caller that pinned an explicit PACPort gets the
-// same pinned-port behavior Apply always had.
-//
-// Like Apply, an invalid cfg is rejected before anything is touched.
+// Restore manual proxy switches without modifying addresses or credentials.
+func (m *Manager) restoreSettings(service string, state State) error {
+	if writer, ok := m.ns.(proxyStateWriter); ok {
+		return writer.SetProxyState(service, state)
+	}
+	var pacErr error
+	if state.AutoProxyURL != "" {
+		pacErr = m.ns.SetAutoProxyURL(service, state.AutoProxyURL)
+	}
+	if !state.AutoProxyEnabled || state.AutoProxyURL == "" {
+		pacErr = errors.Join(pacErr, m.ns.DisableAutoProxy(service))
+	}
+	return errors.Join(pacErr,
+		m.ns.SetWebProxyStates(service, state.WebProxyEnabled, state.SecureWebProxyEnabled),
+		m.ns.SetBypassDomains(service, state.BypassDomains))
+}
+
+func sameSettings(a, b State) bool {
+	return a.AutoProxyEnabled == b.AutoProxyEnabled && a.AutoProxyURL == b.AutoProxyURL &&
+		a.WebProxyEnabled == b.WebProxyEnabled && a.SecureWebProxyEnabled == b.SecureWebProxyEnabled &&
+		slices.Equal(a.BypassDomains, b.BypassDomains)
+}
+
+// releaseLocked returns the settings expected on the next start. A different
+// PAC URL means another app took ownership. Do not write to that service.
+func (m *Manager) releaseLocked() (*State, error) {
+	if m.previous == nil {
+		return nil, nil
+	}
+	service := m.cfg.Service
+	current, err := m.ns.Status(service)
+	if err != nil {
+		return nil, fmt.Errorf("sysproxy: read settings on %s: %w", service, err)
+	}
+	target := *m.previous
+	if current.AutoProxyURL != m.server.url() || !current.AutoProxyEnabled {
+		return &target, nil
+	}
+	if !slices.Equal(current.BypassDomains, bypassDomainsFor(m.cfg.Direct)) {
+		target.BypassDomains = current.BypassDomains
+	}
+	target.WebProxyEnabled = target.WebProxyEnabled || current.WebProxyEnabled
+	target.SecureWebProxyEnabled = target.SecureWebProxyEnabled || current.SecureWebProxyEnabled
+	if err := m.restoreSettings(service, target); err != nil {
+		// Keep the currently served PAC usable until a retry succeeds.
+		return nil, errors.Join(fmt.Errorf("sysproxy: restore settings on %s: %w", service, err),
+			m.restoreSettings(service, current))
+	}
+	if _, exact := m.ns.(proxyStateWriter); !exact && target.AutoProxyURL == "" {
+		// networksetup retains the most recent URL while disabled.
+		target.AutoProxyURL = current.AutoProxyURL
+	}
+	return &target, nil
+}
+
+// Suspend releases the service and PAC listener but keeps the user's rules.
+func (m *Manager) Suspend() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.paused {
+		return nil
+	}
+	released, err := m.releaseLocked()
+	if err != nil {
+		return err
+	}
+	m.released = released
+	m.previous = nil
+	m.paused = true
+	return m.server.close()
+}
+
+// Resume is called only after the proxy starts. Explicit network edits made
+// during the pause take precedence over automatically reapplying the PAC.
+func (m *Manager) Resume() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.paused {
+		return nil
+	}
+	if m.released != nil {
+		current, err := m.ns.Status(m.cfg.Service)
+		if err != nil {
+			return err
+		}
+		if !sameSettings(current, *m.released) {
+			m.cfg.Mode = ModeOff
+		}
+	}
+	if err := m.applyLocked(m.cfg); err != nil {
+		return err
+	}
+	m.paused = false
+	return nil
+}
+
+// Restore loads the persisted rules on daemon startup. A persisted ModeOff
+// is inert. Until the proxy starts, only clean up a stale pinned PAC left
+// behind by an older singctl. Never guess which ephemeral port was ours.
 func (m *Manager) Restore(cfg Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if cfg.Mode == ModeOff {
-		m.mu.Lock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cfg.Mode == ModeOff && m.previous == nil {
 		m.cfg = cfg
-		m.mu.Unlock()
 		return nil
 	}
-	return m.Apply(cfg)
+	if m.paused {
+		m.cfg = cfg
+		m.released = nil
+		return m.cleanupStalePAC(cfg)
+	}
+	return m.applyLocked(cfg)
+}
+
+// Older versions kept the PAC enabled after stopping the proxy. The saved
+// port, exact PAC path and exclusion list must all agree. A live listener
+// or an ambiguous connection error means we cannot claim the endpoint.
+func (m *Manager) cleanupStalePAC(cfg Config) error {
+	if cfg.PACPort == 0 {
+		return nil
+	}
+	current, err := m.ns.Status(cfg.Service)
+	if err != nil {
+		return err
+	}
+	addr := fmt.Sprintf("127.0.0.1:%d", cfg.PACPort)
+	if !current.AutoProxyEnabled || current.AutoProxyURL != "http://"+addr+"/proxy.pac" ||
+		!slices.Equal(current.BypassDomains, bypassDomainsFor(cfg.Direct)) {
+		return nil
+	}
+	conn, err := net.DialTimeout("tcp", addr, 250*time.Millisecond)
+	if err == nil {
+		conn.Close()
+		return nil
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return nil
+	}
+	if writer, ok := m.ns.(proxyStateWriter); ok {
+		current.AutoProxyEnabled = false
+		current.AutoProxyURL = ""
+		current.BypassDomains = nil
+		return writer.SetProxyState(cfg.Service, current)
+	}
+	if err := m.ns.DisableAutoProxy(cfg.Service); err != nil {
+		return err
+	}
+	if len(current.BypassDomains) != 0 {
+		return m.ns.SetBypassDomains(cfg.Service, nil)
+	}
+	return nil
 }
 
 // Import decodes a SYSPROXY-IMPORT payload (see DecodeImport: an INI Config,

@@ -25,6 +25,7 @@ type fakeNetworkSetup struct {
 	autoURL       map[string]string
 	autoEnabled   map[string]bool
 	webEnabled    map[string]bool
+	secureEnabled map[string]bool
 	bypassDomains map[string][]string
 }
 
@@ -53,6 +54,7 @@ func newFakeNetworkSetup() *fakeNetworkSetup {
 		autoURL:       map[string]string{},
 		autoEnabled:   map[string]bool{},
 		webEnabled:    map[string]bool{},
+		secureEnabled: map[string]bool{},
 		bypassDomains: map[string][]string{},
 	}
 }
@@ -83,6 +85,7 @@ func (f *fakeNetworkSetup) DisableWebProxy(service string) error {
 	defer f.mu.Unlock()
 	f.record("DisableWebProxy " + service)
 	f.webEnabled[service] = false
+	f.secureEnabled[service] = false
 	return nil
 }
 
@@ -102,10 +105,11 @@ func (f *fakeNetworkSetup) Status(service string) (State, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return State{
-		AutoProxyEnabled: f.autoEnabled[service],
-		AutoProxyURL:     f.autoURL[service],
-		WebProxyEnabled:  f.webEnabled[service],
-		BypassDomains:    append([]string(nil), f.bypassDomains[service]...),
+		AutoProxyEnabled:      f.autoEnabled[service],
+		AutoProxyURL:          f.autoURL[service],
+		WebProxyEnabled:       f.webEnabled[service],
+		SecureWebProxyEnabled: f.secureEnabled[service],
+		BypassDomains:         append([]string(nil), f.bypassDomains[service]...),
 	}, nil
 }
 
@@ -1045,5 +1049,166 @@ func TestManager_Restore_InvalidConfig_AppliesNothing(t *testing.T) {
 	}
 	if got := m.Config(); got.Mode != ModeOff {
 		t.Errorf("Restore(invalid) changed the live config to %+v, want unchanged ModeOff default", got)
+	}
+}
+
+func (f *fakeNetworkSetup) SetWebProxyStates(service string, web, secure bool) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.webEnabled[service] = web
+	f.secureEnabled[service] = secure
+	return nil
+}
+
+func TestManager_ReleaseOriginalSettingsOnMigration(t *testing.T) {
+	ns := newFakeNetworkSetup()
+	ns.autoURL["Wi-Fi"] = "https://office.example/disabled.pac"
+	ns.webEnabled["Wi-Fi"] = true
+	ns.bypassDomains["Wi-Fi"] = []string{"*.office.example"}
+	ns.autoEnabled["Ethernet"] = true
+	ns.autoURL["Ethernet"] = "https://ethernet.example/old.pac"
+	ns.secureEnabled["Ethernet"] = true
+	before, _ := ns.Status("Wi-Fi")
+	ethernet, _ := ns.Status("Ethernet")
+	m := NewManager(ns)
+	defer m.Close()
+	cfg := testExcludeConfig()
+	if err := m.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Service = "Ethernet"
+	if err := m.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ns.Status("Wi-Fi"); !reflect.DeepEqual(got, before) {
+		t.Errorf("Wi-Fi after migration: %+v, want %+v", got, before)
+	}
+	if err := m.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ns.Status("Ethernet"); !reflect.DeepEqual(got, ethernet) {
+		t.Errorf("Ethernet after suspend: %+v, want %+v", got, ethernet)
+	}
+}
+
+func TestManager_ChangesDuringPauseWin(t *testing.T) {
+	ns := newFakeNetworkSetup()
+	m := NewManager(ns)
+	defer m.Close()
+	if err := m.Apply(testExcludeConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	ns.webEnabled["Wi-Fi"] = true
+	if err := m.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if ns.autoEnabled["Wi-Fi"] || !ns.webEnabled["Wi-Fi"] {
+		t.Fatal("resume replaced a manual proxy set while off")
+	}
+}
+
+func TestManager_FirstApplyFailureRestoresPriorState(t *testing.T) {
+	ns := &failingNetworkSetup{fakeNetworkSetup: newFakeNetworkSetup(), failBypass: true}
+	ns.autoURL["Wi-Fi"] = "https://office.example/pac"
+	ns.autoEnabled["Wi-Fi"] = true
+	ns.secureEnabled["Wi-Fi"] = true
+	before, _ := ns.Status("Wi-Fi")
+	m := NewManager(ns)
+	defer m.Close()
+	if err := m.Apply(testExcludeConfig()); err == nil {
+		t.Fatal("expected bypass error")
+	}
+	if got, _ := ns.Status("Wi-Fi"); !reflect.DeepEqual(got, before) {
+		t.Errorf("failed apply left %+v, want %+v", got, before)
+	}
+}
+
+func TestManager_ReleaseFailureKeepsPACAndAllowsRetry(t *testing.T) {
+	ns := &failingNetworkSetup{fakeNetworkSetup: newFakeNetworkSetup()}
+	ns.bypassDomains["Wi-Fi"] = []string{"office.test"}
+	m := NewManager(ns)
+	defer m.Close()
+	if err := m.Apply(testExcludeConfig()); err != nil {
+		t.Fatal(err)
+	}
+	active, _ := ns.Status("Wi-Fi")
+	ns.failBypass = true
+	if err := m.Suspend(); err == nil {
+		t.Fatal("expected failure")
+	}
+	if got, _ := ns.Status("Wi-Fi"); !reflect.DeepEqual(got, active) || !m.Status().PACServerUp {
+		t.Fatalf("failed Off left half-restored settings: %+v", got)
+	}
+	ns.failBypass = false
+	if err := m.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ns.Status("Wi-Fi"); got.AutoProxyEnabled || !reflect.DeepEqual(got.BypassDomains, []string{"office.test"}) {
+		t.Fatalf("retry failed: %+v", got)
+	}
+}
+
+func TestManager_StartupWithPinnedPAC(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		live, otherRules, otherURL bool
+	}{
+		{name: "stale"}, {name: "live", live: true}, {name: "different rules", otherRules: true}, {name: "different URL", otherURL: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := testExcludeConfig()
+			cfg.PACPort = ln.Addr().(*net.TCPAddr).Port
+			if tc.live {
+				defer ln.Close()
+			} else {
+				ln.Close()
+			}
+			ns := newFakeNetworkSetup()
+			ns.autoURL[cfg.Service] = fmt.Sprintf("http://127.0.0.1:%d/proxy.pac", cfg.PACPort)
+			ns.autoEnabled[cfg.Service] = true
+			ns.bypassDomains[cfg.Service] = bypassDomainsFor(cfg.Direct)
+			if tc.otherRules {
+				ns.bypassDomains[cfg.Service] = []string{"other.test"}
+			}
+			if tc.otherURL {
+				ns.autoURL[cfg.Service] = "https://other.test/proxy.pac"
+			}
+			m := NewManager(ns)
+			defer m.Close()
+			if err := m.Suspend(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Restore(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if tc.live || tc.otherRules || tc.otherURL {
+				if calls := ns.callLog(); len(calls) != 0 {
+					t.Fatalf("unowned PAC modified: %v", calls)
+				}
+				return
+			}
+			if got, _ := ns.Status(cfg.Service); got.AutoProxyEnabled || len(got.BypassDomains) != 0 {
+				t.Fatalf("left a dead pinned PAC active on upgrade: %+v", got)
+			}
+			if m.Status().Mode != ModeOff || m.Config().Mode != cfg.Mode {
+				t.Fatal("effective mode must be off while retaining saved rules")
+			}
+			if err := m.Resume(); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Suspend(); err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := ns.Status(cfg.Service); got.AutoProxyEnabled {
+				t.Fatalf("reactivated the stale PAC on Off: %+v", got)
+			}
+		})
 	}
 }
