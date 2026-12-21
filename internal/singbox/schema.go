@@ -330,11 +330,12 @@ type Reality struct {
 }
 
 type Transport struct {
-	Type        string            `json:"type"` // "grpc", "ws", "http"
-	ServiceName string            `json:"service_name,omitempty"`
-	Path        string            `json:"path,omitempty"`
-	Host        []string          `json:"host,omitempty"`    // http transport Host list
-	Headers     map[string]string `json:"headers,omitempty"` // ws Host header etc.
+	Type          string            `json:"type"` // "grpc", "ws", "http"
+	ServiceName   string            `json:"service_name,omitempty"`
+	MaxTransports uint8             `json:"max_transports,omitempty"`
+	Path          string            `json:"path,omitempty"`
+	Host          []string          `json:"host,omitempty"`    // http transport Host list
+	Headers       map[string]string `json:"headers,omitempty"` // ws Host header etc.
 }
 
 // --- Route ---

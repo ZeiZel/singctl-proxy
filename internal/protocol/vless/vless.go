@@ -35,6 +35,7 @@ var (
 	ErrInvalidPort                         = errors.New("invalid port")
 	ErrMissingRealityKey                   = errors.New("reality selected but public key (pbk) is missing")
 	ErrUnsupportedTransport                = errors.New("unsupported transport type")
+	ErrInvalidGRPCMaxTransports            = errors.New("expected a single gRPC transport limit from 1 to 4")
 	ErrUnsupportedSecurity                 = errors.New("unsupported security type")
 	ErrUnsupportedEncryption               = errors.New("unsupported encryption (only 'none' is supported)")
 	ErrUnsupportedXHTTPMode                = errors.New("unsupported xhttp mode")
@@ -120,13 +121,14 @@ type RealityParams struct {
 
 // TransportParams holds stream-transport settings.
 type TransportParams struct {
-	Type        TransportType
-	ServiceName string   // grpc
-	Path        string   // ws / http / xhttp
-	Host        []string // ws / http / xhttp Host header
-	HeaderType  string
-	Mode        string // xhttp: "", "auto", "packet-up", "stream-up", "stream-one"
-	Extra       string // xhttp: the link's raw `extra=` JSON blob (compacted), "" if absent
+	Type          TransportType
+	ServiceName   string   // grpc
+	MaxTransports uint8    // grpc, zero preserves the default
+	Path          string   // ws / http / xhttp
+	Host          []string // ws / http / xhttp Host header
+	HeaderType    string
+	Mode          string // xhttp: "", "auto", "packet-up", "stream-up", "stream-one"
+	Extra         string // xhttp: the link's raw `extra=` JSON blob (compacted), "" if absent
 }
 
 // Params is everything a VLESS outbound needs, carved out of the link.
@@ -165,7 +167,7 @@ func (Module) Descriptor() protocol.Descriptor {
 //
 // Form: vless://<uuid>@<host>:<port>?<params>#<name>
 // Recognised params: type, security, pbk, sid, sni, fp, flow, alpn, host, path,
-// serviceName, headerType, allowInsecure, mode, extra (the last two only for
+// serviceName, grpcMaxTransports, headerType, allowInsecure, mode, extra (the last two only for
 // type=xhttp). Defaults: type=tcp, security=none.
 func (Module) Parse(raw string) (protocol.Profile, error) {
 	raw = strings.TrimSpace(raw)
@@ -259,6 +261,14 @@ func (Module) Parse(raw string) (protocol.Profile, error) {
 			Host:        splitCSV(q.Get("host")),
 			HeaderType:  q.Get("headerType"),
 		},
+	}
+
+	if values, ok := q["grpcMaxTransports"]; transport == TransportGRPC && ok {
+		limit, err := strconv.ParseUint(values[0], 10, 8)
+		if len(values) != 1 || err != nil || limit < 1 || limit > 4 {
+			return protocol.Profile{}, parseErr("grpcMaxTransports", values[0], ErrInvalidGRPCMaxTransports)
+		}
+		params.Transport.MaxTransports = uint8(limit)
 	}
 
 	if security == SecurityReality {
@@ -395,7 +405,7 @@ func tlsCfg(sec SecurityType, tp TLSParams, rp RealityParams) *singbox.TLS {
 func buildTransport(tp TransportParams) *singbox.Transport {
 	switch tp.Type {
 	case TransportGRPC:
-		return &singbox.Transport{Type: "grpc", ServiceName: tp.ServiceName}
+		return &singbox.Transport{Type: "grpc", ServiceName: tp.ServiceName, MaxTransports: tp.MaxTransports}
 	case TransportWS:
 		t := &singbox.Transport{Type: "ws", Path: tp.Path}
 		if len(tp.Host) > 0 {

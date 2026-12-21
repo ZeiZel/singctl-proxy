@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -29,10 +30,14 @@ var defaultClientHeader = http.Header{
 
 const responseHeaderTimeout = 30 * time.Second
 
+var errHeaderTimeout = E.New("gRPC response header timeout")
+
 type Client struct {
 	ctx        context.Context
 	serverAddr M.Socksaddr
-	transport  *http2.Transport
+	mu         sync.Mutex
+	transports []clientTransport
+	dialTLS    func(context.Context, string, string, *tls.STDConfig) (net.Conn, error)
 	options    option.V2RayGRPCOptions
 	url        *url.URL
 	host       string
@@ -49,11 +54,6 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		ctx:        ctx,
 		serverAddr: serverAddr,
 		options:    options,
-		transport: &http2.Transport{
-			ReadIdleTimeout:    time.Duration(options.IdleTimeout),
-			PingTimeout:        time.Duration(options.PingTimeout),
-			DisableCompression: true,
-		},
 		url: &url.URL{
 			Scheme:  "https",
 			Host:    serverAddr.String(),
@@ -63,7 +63,7 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		host: host,
 	}
 	if tlsConfig == nil {
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
 			return dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
 		}
 	} else {
@@ -71,18 +71,55 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 		}
 		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.transport.DialTLSContext = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
 			return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
 		}
 	}
-
+	client.transports = client.newTransports()
 	return client
+}
+
+func (c *Client) newTransports() []clientTransport {
+	limit := int(c.options.MaxTransports)
+	if limit < 1 || limit > maxTransports {
+		limit = 1
+	}
+	slots := make([]clientTransport, limit)
+	for i := range slots {
+		transport := &http2.Transport{
+			DialTLSContext:     c.dialTLS,
+			ReadIdleTimeout:    time.Duration(c.options.IdleTimeout),
+			PingTimeout:        time.Duration(c.options.PingTimeout),
+			DisableCompression: true,
+		}
+		if limit > 1 {
+			transport.IdleConnTimeout = transportIdleTimeout
+			// Let HTTP/2 retire unresponsive connections even on quiet streams.
+			if transport.ReadIdleTimeout == 0 {
+				transport.ReadIdleTimeout = 30 * time.Second
+			}
+		}
+		slots[i].transport = transport
+	}
+
+	return slots
 }
 
 func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	pipeInReader, pipeInWriter := io.Pipe()
-	requestCtx, cancel := context.WithCancel(ctx)
-	headerTimer := time.AfterFunc(responseHeaderTimeout, cancel)
+	requestCtx, cancelRequest := context.WithCancelCause(ctx)
+	slot, release := c.acquire()
+	// Parent cancellation can precede Close. Release synchronously on Close
+	// as well, so a subsequent dial sees the slot as available immediately.
+	stop := context.AfterFunc(requestCtx, release)
+	cancel := func() {
+		stop()
+		cancelRequest(nil)
+		release()
+	}
+	headerTimer := time.AfterFunc(responseHeaderTimeout, func() {
+		cancelRequest(errHeaderTimeout)
+	})
 	request := &http.Request{
 		Method: http.MethodPost,
 		Body:   pipeInReader,
@@ -93,16 +130,23 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	request = request.WithContext(requestCtx)
 	conn := newLateGunConn(pipeInWriter, pipeInReader, cancel)
 	go func() {
-		response, err := c.transport.RoundTrip(request)
+		response, err := slot.transport.RoundTrip(request)
 		headerTimer.Stop()
+		// A caller closing a stream or reaching its own deadline says
+		// nothing about the health of the upstream connection.
+		if cause := context.Cause(requestCtx); cause == nil || cause == errHeaderTimeout {
+			c.record(slot, cause == nil && err == nil && response.StatusCode == http.StatusOK)
+		}
 		if err != nil {
 			_ = pipeInReader.CloseWithError(err)
 			conn.setup(nil, err)
+			cancel()
 		} else if response.StatusCode != 200 {
 			response.Body.Close()
 			statusErr := E.New("v2ray-grpc: unexpected status: ", response.Status)
 			_ = pipeInReader.CloseWithError(statusErr)
 			conn.setup(nil, statusErr)
+			cancel()
 		} else {
 			conn.setup(response.Body, nil)
 		}
@@ -111,6 +155,14 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) Close() error {
-	v2rayhttp.ResetTransport(c.transport)
+	// Network resets reuse the client. Late releases and errors from the
+	// previous network must not modify the new pool's health or counters.
+	c.mu.Lock()
+	previous := c.transports
+	c.transports = c.newTransports()
+	c.mu.Unlock()
+	for i := range previous {
+		v2rayhttp.ResetTransport(previous[i].transport)
+	}
 	return nil
 }
