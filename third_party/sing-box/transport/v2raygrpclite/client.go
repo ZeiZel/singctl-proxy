@@ -37,13 +37,18 @@ type Client struct {
 	serverAddr M.Socksaddr
 	mu         sync.Mutex
 	transports []clientTransport
-	dialTLS    func(context.Context, string, string, *tls.STDConfig) (net.Conn, error)
+	generation *clientGeneration
+	dialer     N.Dialer
+	tlsConfig  tls.Config
 	options    option.V2RayGRPCOptions
 	url        *url.URL
 	host       string
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayGRPCOptions, tlsConfig tls.Config) adapter.V2RayClientTransport {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var host string
 	if tlsConfig != nil && tlsConfig.ServerName() != "" {
 		host = M.ParseSocksaddrHostPort(tlsConfig.ServerName(), serverAddr.Port).String()
@@ -53,6 +58,8 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 	client := &Client{
 		ctx:        ctx,
 		serverAddr: serverAddr,
+		dialer:     dialer,
+		tlsConfig:  tlsConfig,
 		options:    options,
 		url: &url.URL{
 			Scheme:  "https",
@@ -62,32 +69,39 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 		},
 		host: host,
 	}
-	if tlsConfig == nil {
-		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, M.ParseSocksaddr(addr))
-		}
-	} else {
-		if len(tlsConfig.NextProtos()) == 0 {
-			tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
-		}
-		tlsDialer := tls.NewDialer(dialer, tlsConfig)
-		client.dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
-			return tlsDialer.DialTLSContext(ctx, M.ParseSocksaddr(addr))
-		}
+	if tlsConfig != nil && len(tlsConfig.NextProtos()) == 0 {
+		tlsConfig.SetNextProtos([]string{http2.NextProtoTLS})
 	}
-	client.transports = client.newTransports()
+	client.generation = newClientGeneration(ctx)
+	client.transports = client.newTransports(client.generation)
 	return client
 }
 
-func (c *Client) newTransports() []clientTransport {
+func (c *Client) newTransports(generation *clientGeneration) []clientTransport {
 	limit := int(c.options.MaxTransports)
 	if limit < 1 || limit > maxTransports {
 		limit = 1
 	}
+	dialer := &generationDialer{dialer: c.dialer, gen: generation}
+	var dialTLS func(context.Context, string, string, *tls.STDConfig) (net.Conn, error)
+	if c.tlsConfig == nil {
+		dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+			return generation.withCancel(ctx, func(dialCtx context.Context) (net.Conn, error) {
+				return dialer.DialContext(dialCtx, network, M.ParseSocksaddr(addr))
+			})
+		}
+	} else {
+		tlsDialer := tls.NewDialer(dialer, c.tlsConfig)
+		dialTLS = func(ctx context.Context, network, addr string, cfg *tls.STDConfig) (net.Conn, error) {
+			return generation.withCancel(ctx, func(dialCtx context.Context) (net.Conn, error) {
+				return tlsDialer.DialTLSContext(dialCtx, M.ParseSocksaddr(addr))
+			})
+		}
+	}
 	slots := make([]clientTransport, limit)
 	for i := range slots {
 		transport := &http2.Transport{
-			DialTLSContext:     c.dialTLS,
+			DialTLSContext:     dialTLS,
 			ReadIdleTimeout:    time.Duration(c.options.IdleTimeout),
 			PingTimeout:        time.Duration(c.options.PingTimeout),
 			DisableCompression: true,
@@ -159,8 +173,14 @@ func (c *Client) Close() error {
 	// previous network must not modify the new pool's health or counters.
 	c.mu.Lock()
 	previous := c.transports
-	c.transports = c.newTransports()
+	previousGeneration := c.generation
+	generation := newClientGeneration(c.ctx)
+	c.generation = generation
+	c.transports = c.newTransports(generation)
 	c.mu.Unlock()
+	if previousGeneration != nil {
+		previousGeneration.close()
+	}
 	for i := range previous {
 		v2rayhttp.ResetTransport(previous[i].transport)
 	}
