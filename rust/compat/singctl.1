@@ -1,0 +1,296 @@
+.TH SINGCTL 1 "2026" "singctl" "User Commands"
+.SH NAME
+singctl \- native Rust proxy client, user service and desktop control
+.SH SYNOPSIS
+.B singctl
+.RI [ flags ]
+.br
+.B singctl gui
+.br
+.B singctl update
+.RI "check|install|later|skip " [args]
+.br
+.B singctl ctl
+.I VERB
+.RI [ argument ]
+.SH DESCRIPTION
+.B singctl
+is one native Rust executable (edition 2024) that implements the CLI, the
+user-level background service, the control-socket protocol (all 43 v1.17.0
+verbs), profile/subscription storage and migration, local SOCKS5/HTTP proxy
+listeners, failover/URLTest, firewall rules, settings, logging, traffic and
+connections, and a local Clash-compatible API. The network protocols are
+provided by the in-tree Rust engine when linked; no Go, sing-box, Xray, SwiftUI,
+Node or TUI is required. This QA checkpoint build has no engine dependency and
+fails closed with an unmistakable "protocol engine unavailable" error for any
+tunnel dial or proxy/VPN mode instead of reporting success or protection.
+.PP
+There is no interactive terminal UI. The desktop window is opened with
+.B singctl gui
+(or by the macOS .app bundle, whose Info.plist sets
+.B SINGCTL_GUI_LAUNCH=1
+for a no-argument Finder launch). The GUI talks directly to
+.B control.sock
+in
+.B SINGCTL_CONFIG_DIR
+(default
+.IR ~/.config/singctl )
+and never passes secrets in argv. Opening the GUI, Finder launch, preview and
+post-update relaunch do not start a service or write files/settings; the UI
+starts the daemon only on an explicit user action. On-demand `--daemon`
+without explicit `--proxy`/`--vpn` starts in off mode and does not apply saved
+autostart/active mode or restore system proxy state, so it cannot change mode
+or OS state by itself.
+.PP
+Proxy mode listens on loopback (SOCKS5 127.0.0.1:1080 and HTTP 127.0.0.1:2080
+by default) and fails closed without direct egress when no tunnel is
+available. VPN (TUN) mode and the macOS VPN fail-closed blocking TUN are not
+implemented in this Rust build: requesting them returns an explicit error and
+never reports protection that is not present. Loopback proxy mode runs without
+root as a user service; OS-level system proxy, DNS/VPN cleanup, per-app
+extension and startup integration are delegated to the platform crate and fail
+closed with a specific message when unavailable.
+.SH SUBCOMMANDS
+.TP
+.B gui
+Open the GPUI desktop window without starting a service or changing files/settings.
+.TP
+.B update
+.RB `"check [--auto] [--json]"',
+.RB `"install --confirm TOKEN [--json]"',
+.RB `"later TOKEN [--json]"',
+.RB `"skip TOKEN [--json]"'.
+Checks the latest signed release and installs only the exact confirmed offer.
+Scheduled service/UI checks use the auto path, never install, and never print
+offers or secrets to redirected output/logs.
+.TP
+.B ctl
+.I VERB
+.RI [ argument ]
+Send one 1.17-framed request to the running service and print its reply.
+.SH FLAGS
+.TP
+.BR \-k ", " \-\-key " " \fIlink\fR
+Share link to load. The protocol is taken from the link's scheme, so there is
+nothing to select: \fBvless://\fR, \fBvmess://\fR, \fBtrojan://\fR,
+\fBss://\fR, \fBhysteria2://\fR (alias \fBhy2://\fR), \fBhysteria://\fR
+(alias \fBhy://\fR), \fBtuic://\fR and \fBanytls://\fR are accepted.
+May be given more than once to register several
+servers; the proxy then picks the fastest reachable one automatically
+(latency-tested, priority follows the order given).
+.TP
+.BR \-\-sub " " \fIURL\fR
+Subscription URL \(em an \fBhttp(s)://\fR address a panel hands out, returning a
+list of share links. May be repeated. Its servers are owned by the
+subscription: they refresh automatically and cannot be renamed or deleted one
+by one, because the next refresh would undo that. Manual keys and subscription
+servers coexist.
+.TP
+.B \-\-headless
+Run the service in the foreground without a detached child (there is no
+terminal UI). With no key/subscription the service stays up in off mode waiting
+for keys/mode via the control socket. Used by launchd/systemd user units and
+scripts.
+.TP
+.BR \-l ", " \-\-logs
+Stream service logs to stdout instead of singbox.log.
+.TP
+.B \-\-verbose
+Verbose service logging (level=info). The default is a quiet
+.B warn
+level, which keeps errors but drops the per-connection log firehose.
+.TP
+.B \-\-vpn
+Request VPN (TUN) mode on start. VPN/TUN mode is not available in this Rust
+build and fails closed with a specific error; the service stays in off mode
+instead of claiming VPN protection.
+.TP
+.B \-\-vpn\-fail\-closed
+macOS-only fail-closed VPN-loss preference preserved from v1.17.0. The TUN
+blocking driver is not implemented in this Rust build, so enabling it returns
+an explicit unavailable error and the preference is never reported as active;
+it is preserved on disk for migration compatibility.
+.TP
+.BR \-p ", " \-\-proxy
+Enable proxy mode on start.
+.TP
+.B \-\-daemon
+Run detached in the background and exit, so the service keeps running after the
+terminal closes. Re-execs the same executable headless with setsid and an
+inherited lifetime lock descriptor; the key is loaded from the saved profile and
+never placed in argv. Without explicit `--proxy`/`--vpn` an on-demand `--daemon`
+stays in off mode regardless of saved autostart/active state (update restart
+re-applies the previous mode via explicit MODE when an engine is linked), and
+an empty profile may start an off-mode waiting service. Manage it with
+.BR \-\-status ", " \-\-attach " and " \-\-stop .
+.TP
+.BI \-\-port " n"
+Local SOCKS port (HTTP proxy listens on port+1; defaults: 1080/2080).
+.TP
+.BI \-\-clash\-api " host:port"
+Address of the local Clash-compatible API, used for connection metadata
+(process, destination, chain), traffic counters, proxy selection and
+per-server latency. Bound to the configured address with a random secret by
+default. Default: 127.0.0.1:9090.
+.TP
+.B \-\-no\-clash\-api
+Disable the Clash API (no connection logging or latency metrics).
+.TP
+.BI \-\-clash\-secret " s"
+Clash API secret. Default: a random token generated per run.
+.TP
+.BI \-\-urltest\-url " url"
+Probe URL used to latency-test servers for failover. Default: gstatic
+generate_204.
+.TP
+.BI \-\-urltest\-interval " d"
+How often servers are re-probed (e.g. 3m). Default: 3m.
+.TP
+.BI \-\-urltest\-tolerance " ms"
+Latency hysteresis before switching the active server. Default: 50.
+.TP
+.BI \-\-route\-pid " pid"
+Route an already-running process's traffic through the proxy. On macOS this
+uses the ProxyExtension system extension (requires it installed and approved);
+other platforms do not provide native per-PID routing. Repeatable.
+.TP
+.B \-\-launch " \-\- cmd args..."
+Run a command with its traffic routed through the proxy. On macOS this uses
+the system extension; on other platforms it injects proxy environment variables
+(HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) into the child, which only covers env-aware
+applications.
+.TP
+.BI \-\-restart\-pid " pid"
+Recover a running process's command line, terminate it, and relaunch it routed
+through the proxy. Best-effort (argv via ps). Repeatable.
+.TP
+.B \-\-attach
+Attach to an already-running singctl instance (started, e.g., with
+.B \-\-headless
+in another tab) and live-tail its log. Ctrl+C detaches without stopping it.
+Runs without root.
+.PP
+Note: simply launching
+.B singctl
+again while an instance is already running does NOT start a second proxy (which
+would fail to bind the port) — it applies the requested mode (\-\-proxy/\-\-vpn)
+to the running instance over the control socket and exits, the same as an
+explicit second
+.B \-\-headless
+launch. A bare
+.B singctl
+with nothing running and no flags prints status/help instead of starting
+anything.
+.TP
+.B \-\-stop
+Tell the running instance to shut down. Runs without root.
+.TP
+.B \-\-status
+Print the running instance's status (PID, mode, start time). Runs without root.
+.TP
+.BR \-y ", " \-\-yes
+Skip the confirmation prompt for destructive actions
+.RB ( \-\-stop ", " \-\-restart\-pid ).
+Useful for scripts.
+.TP
+.BI \-\-env\-file " path"
+Load environment variables from this file (default: ./.env if present).
+.TP
+.B \-\-no\-save
+Do not persist the key to ~/.config/singctl.
+.TP
+.B \-\-man
+Print this man page (roff) and exit.
+.TP
+.BR \-v ", " \-\-version
+Print version and exit.
+.TP
+.BR \-h ", " \-\-help
+Show usage help.
+.SH ENVIRONMENT
+.TP
+.B SINGCTL_KEY
+Share link, used when
+.B \-\-key
+is not given. May contain several newline-separated links.
+.TP
+.B SINGCTL_KEYS
+Several newline/semicolon-separated share links for failover. They need not
+share a protocol \(em the failover group is protocol-agnostic.
+.TP
+.B SINGCTL_SUB
+Subscription URL(s), separated by newlines, semicolons or commas.
+.TP
+.B SINGCTL_PORT
+SOCKS port, used when
+.B \-\-port
+is not given.
+.TP
+.B SINGCTL_CLASH_API
+Clash API address, used when
+.B \-\-clash\-api
+is left at its default.
+.TP
+.B SINGCTL_CLASH_SECRET
+Clash API secret, used when
+.B \-\-clash\-secret
+is unset.
+.PP
+These variables can also be placed in a .env file in the working directory.
+.TP
+.B SINGCTL_CONFIG_DIR
+Configuration/state directory (default
+.IR ~/.config/singctl ).
+All files, the control socket, instance advertisement, update state and UI
+preferences honor it.
+.TP
+.B SINGCTL_GUI_LAUNCH
+Set to
+.B 1
+by the macOS .app Info.plist for a no-argument Finder launch; the no-arg launch
+opens the GUI while CLI arguments keep normal CLI behavior.
+.TP
+.B SINGCTL_DISABLE_UPDATE_CHECK
+Set to
+.B 1
+to disable the service's scheduled automatic update check (manual update
+commands are unaffected; used by hermetic/offline setups).
+.SH FILES
+.TP
+.B SINGCTL_CONFIG_DIR/profile.txt
+Saved manual key(s), order and duplicates preserved.
+.TP
+.B SINGCTL_CONFIG_DIR/subscriptions.json
+Subscription records with cached last-good links and metadata.
+.TP
+.B SINGCTL_CONFIG_DIR/firewall.json
+Firewall rules; sysproxy.ini, vpn-fail-closed, autostart-mode.txt and
+intro-shown are imported from v1.17.0 and preserved.
+.TP
+.B SINGCTL_CONFIG_DIR/settings.json
+Explicit settings; state.json stores last active mode and manual proxy
+selection. settings.json state is honored on update restart.
+.TP
+.B SINGCTL_CONFIG_DIR/control.sock
+0600 Unix control socket (43 verbs); instance.json advertises PID/mode/version
+for discovery and update verification.
+.TP
+.B SINGCTL_CONFIG_DIR/singbox.log
+Service log output (rotated at 8 MiB to singbox.log.1); never contains keys or
+scheduled update offers.
+.SH NOTES
+Loopback proxy mode and the user service do not require root. VPN/TUN and
+macOS system-extension capture require OS support that is not bundled in this
+build; unavailable actions fail closed with an explicit reason instead of
+pretending protection. A recursive directory 0700 / sensitive files 0600,
+owner/symlink checks and atomic migration backups are enforced. Opening the
+desktop window (including Finder and preview) never starts a service, creates
+files/settings, forces a connection or changes OS proxy/DNS/VPN state by
+itself; mode changes happen only through explicit user/CLI/MODE actions.
+.PP
+Applications started or restarted through the platform router
+.RB ( \-\-launch " or " \-\-restart\-pid )
+follow the platform crate's user/extension rules; per-process actions require
+an active proxy mode.
+.SH SEE ALSO
+singctl(1) documentation in rust/README.md
