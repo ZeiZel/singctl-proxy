@@ -4,9 +4,10 @@ This is the root `singctl` package (binary `singctl` + library crate `singctl`) 
 v1.17.0 → Rust migration. It is a **standalone Cargo package** (no `[workspace]`, edition 2024,
 version `1.18.0-dev.0`). It owns the CLI, daemon/service lifecycle, control-socket IPC (all 43
 verbs), secure profile store + v1.17 migration, proxy listeners, subscriptions, failover/URLTest,
-mode lifecycle, firewall, settings, logging, traffic/connections, Clash-compatible API, and root
-integration of the sibling crates under `rust/{ui,update,platform}` with the engine adapter kept as a
-supplemental compat artifact for the next reintegration turn.
+mode lifecycle (proxy and native TUN/VPN), firewall, settings, logging, traffic/connections,
+Clash-compatible API, and root integration of sibling crates under
+`rust/{engine,ui,update,platform}` (the native engine is linked by default; VPN data plane uses
+`tun-rs` + `netstack-smoltcp` in-process).
 
 ## Build & test
 
@@ -14,35 +15,32 @@ Run from `rust/` with the crate-local target directory (build jobs capped at 3):
 
 ```sh
 cd rust
-CARGO_BUILD_JOBS=3 cargo build            # default QA checkpoint: ui, platform, update
-CARGO_BUILD_JOBS=3 cargo test             # all root integration tests (UI mock, no engine)
-CARGO_BUILD_JOBS=3 cargo clippy --all-targets
-# Same feature slice explicitly (also does not resolve/build rust/engine):
-CARGO_BUILD_JOBS=3 cargo test --no-default-features --features ui,platform,update
-CARGO_BUILD_JOBS=3 cargo build --no-default-features --features ui,platform,update
+CARGO_BUILD_JOBS=3 cargo build            # default: engine, ui, platform, update
+CARGO_BUILD_JOBS=3 cargo test             # all root integration tests incl. real-engine loopback
+CARGO_BUILD_JOBS=3 cargo clippy --offline --all-targets -- -D warnings
+# Fail-closed no-engine build slice (engine/ui/platform/update all disabled):
+CARGO_BUILD_JOBS=3 cargo test --offline --locked --no-default-features
 ```
 
-Features (sibling crates are optional path dependencies; QA default is UI+platform+update):
+Features (sibling crates are optional path dependencies; all four are enabled by default):
 
 | Feature | Sibling path | Effect |
 | --- | --- | --- |
-| `platform` (default) | `platform` (`singctl-platform`) | forwards `SYSPROXY-*`, `PROC-*`, `APP-*`; sysproxy lifecycle hooks |
+| `engine` (default) | `engine` (`singctl-engine`) | native protocols via `connect`/`connect_udp`, network generation/reset |
+| `platform` (default) | `platform` (`singctl-platform`) | forwards `SYSPROXY-*`, `PROC-*`, `APP-*`; sysproxy hooks; network monitor |
 | `update` (default) | `update` (`singctl-update`) | `singctl update <args>` and silent auto checks |
 | `ui` (default) | `ui` (`singctl-ui`) | `singctl gui` and Finder launch invoke `singctl_ui::run()` |
-| engine (supplemental only) | `engine` (`singctl-engine`) | not in this QA manifest; see reintegration below |
 
-**QA checkpoint / engine reintegration.** `rust/Cargo.toml` has **no engine feature, dependency or
-path reference**, so it builds independently even when `rust/engine` is absent. The preserved real
-adapter (`singctl_engine::connect`) lives in `rust/compat/engine_bridge_wired.rs`; the exact small
-manifest patch (`engine = ["dep:singctl-engine"]`, optional path dependency, default enable) is in
-`rust/compat/engine-reintegration.toml`. Apply that supplemental change and copy/swap the adapter
-back in the next session when the engine crate is available. Until then
-`engine_bridge::engine_available()` is false, `SystemConnector` returns
+**Engine integration.** `rust/Cargo.toml` enables the in-tree `singctl-engine` path dependency by
+default (`default = ["engine", "ui", "platform", "update"]`). `engine_bridge::SystemConnector`
+adapts `singctl_engine::connect` and `singctl_engine::connect_udp`; unsupported protocol features
+return explicit errors and never fall back to direct egress. The optional `--no-default-features`
+build keeps the fail-closed contract: `engine_available()` is false, `SystemConnector` returns
 `ENGINE_UNAVAILABLE_MESSAGE`, `Service::open` publishes it in `STATUS.warning`, and proxy/VPN modes
-fail closed with an unmistakable unavailable error (no listeners, no false success/protection).
-Root `[patch.crates-io]` patches both vendored `gpui` and `gpui-macros` to `ui/vendor/*` (needed
-for the repository Rust 1.99 toolchain); `rust/Cargo.lock` reflects the path patches and contains
-no engine package. All sibling crates remain standalone packages; nested
+fail closed with no listeners and no false success/protection. Root `[patch.crates-io]` patches both
+vendored `gpui` and `gpui-macros` to `ui/vendor/*` (needed for the repository Rust 1.99 toolchain);
+`rust/Cargo.lock` reflects the path dependencies/patches including `singctl-engine` and
+`singctl-update` (latest UI uses the updater). All sibling crates remain standalone packages; nested
 `Cargo.lock`/`target/`/`.cargo-ok` are ignored by `rust/.gitignore`, root `rust/Cargo.lock` is
 retained.
 
@@ -67,11 +65,27 @@ retained.
   explicit `MODE proxy|vpn`/`--proxy`/`--vpn` request. Empty-profile off services are supported.
   `STATUS` includes `version` so update restart can verify the new binary; update restart starts
   off and re-applies the previous mode via explicit `MODE`, while stopped services stay stopped.
-* Engine (when reintegrated via `rust/compat/engine-reintegration.toml` and
-  `engine_bridge_wired.rs`): `singctl_engine::connect(&str, &str, u16).await ->
-  io::Result<Box<dyn Stream>>` wrapped by `engine_bridge::SystemConnector`; stream-only, never falls
-  back to direct egress. In this QA checkpoint `SystemConnector` always returns the explicit
-  unavailable error.
+* VPN (TUN) mode (`MODE vpn` / `--vpn` / autostart `vpn`): starts the in-process TUN data plane
+  described below; requires the `engine` and `platform` features, a configured proxy server, and
+  macOS root or Linux root/CAP_NET_ADMIN. `SINGCTL_DISABLE_TUN=1` always refuses real TUN creation
+  (used by all hermetic tests); the provider checks this and privileges before any OS preflight
+  command, never invokes `sudo`, and reports an explicit `VPN (TUN) mode is not available: ...`
+  error instead of claiming protection. Without the engine/platform features it fails closed.
+* Engine (default): `engine_bridge::SystemConnector` calls
+  `singctl_engine::connect(link, host, port).await -> io::Result<Box<dyn Stream>>` and
+  `singctl_engine::connect_udp(link, host, port).await -> io::Result<Box<dyn Datagram>>` wrapped as
+  a `UdpRelay`; hostnames are passed unresolved so remote tunnel endpoints resolve them. Missing
+  links, failed dials and unsupported protocol features (for example VLESS XTLS Vision flow or unsupported UDP feature combinations)
+  return explicit errors and never fall back to direct egress. Without the `engine` feature the
+  same connector returns `ENGINE_UNAVAILABLE_MESSAGE`.
+* Network-change/wake watcher: with the `platform` feature the service polls
+  `singctl_platform::netmon::NetworkMonitor` (`CommandNetworkSource`, read-only OS queries) every
+  5 s. On a wake/interface change it calls the engine network-generation API
+  (`notify_network_reset`), closes all active proxy connections, resets URLTest probes and bumps
+  the route generation so stale probe results are discarded; active VPN sessions are signalled to
+  stop their data plane, roll back routes, re-run preflight/route protection and restart cleanly;
+  the probe loop keeps a wall-clock sleep/wake fallback. Hermetic tests set
+  `SINGCTL_DISABLE_NETWORK_WATCH=1` (via `clean_cmd`) so they never invoke real OS commands.
 * Hermetic/offline operation: `SINGCTL_DISABLE_UPDATE_CHECK=1` disables the service's scheduled
   auto update check (manual `singctl update check` is unaffected); the integration tests set it so
   no test ever contacts GitHub.
@@ -84,9 +98,11 @@ retained.
   installs, never prints offers/secrets to redirected CLI stdout/stderr or `singbox.log`). All state
   honors `SINGCTL_CONFIG_DIR` (default `$HOME/.config/singctl`, `SUDO_USER` home when run under sudo).
 * Update restart: `--daemon` starts off (on-demand guard) and update's explicit `MODE` restores the
-  previous mode when the engine is linked; empty-profile off services and off services stay off.
-  Update verifies `STATUS.version`; stopped services remain stopped because the updater does not
-  start them. Without the engine, explicit proxy restoration fails closed and stays off.
+  previous mode with the default engine-linked build; empty-profile off services and off services
+  stay off. Update verifies `STATUS.version`; stopped services remain stopped because the updater
+  does not start them. Without the engine feature, explicit proxy restoration fails closed and
+  stays off. A normal service launch (not the on-demand `--daemon` guard) still applies persisted
+  autostart (`autostart-mode.txt`/settings).
 
 ## CLI compatibility (v1.17.0)
 
@@ -112,8 +128,10 @@ the first positional argument, `--` terminator):
   empty profile may start a safe off-mode waiting service.
 * `--status` / `--stop --yes` / `--attach` work over `instance.json` + `control.sock` without root.
 * `--no-save` loads the key in memory without persisting `profile.txt`.
-* Rust intentionally does not require root for loopback proxy mode (user-level service); VPN/TUN is
-  not available and fails closed with a specific error instead of pretending protection.
+* Rust intentionally does not require root for loopback proxy mode (user-level service); VPN (TUN)
+  mode requires macOS root or Linux root/CAP_NET_ADMIN, checks privileges before touching the OS,
+  and fails closed with a specific error when unavailable (never invokes sudo or pretends
+  protection).
 
 ## Control socket (all 43 verbs)
 
@@ -136,7 +154,11 @@ APP-SET-ENABLED APP-REMOVE`. Platform framing is unframed; mode-dependent verbs 
 the v1.17 error `start PROXY or VPN mode first, then route a process` otherwise.
 
 `STATUS` preserves `pid/mode/started_at/cisco_active/proxy_bypass/phys_iface/netext_supported/
-netext_available/warning/protection_active/vpn_fail_closed` JSON shapes and omitempty rules.
+netext_available/warning/protection_active/vpn_fail_closed` JSON shapes and omitempty rules. In VPN
+mode `phys_iface` reports the preflight physical egress, `vpn_fail_closed` reflects the active
+fail-closed preference, and `protection_active` is true only while the macOS emergency blocking
+TUN is actually present; a lost data plane without blocking is reported as mode off with an
+explicit warning (no false protection).
 `SETTINGS-*` uses the exact capitalized v1.17 field names plus `VPNFailClosed` pointer semantics.
 `SUB-LIST` preserves subscription/meta JSON shapes (including Go zero-time serialization and
 unknown-field passthrough). `PROXY-GROUP` always emits `members: []`. `CONNECTIONS` preserves the
@@ -172,16 +194,24 @@ sizes + SHA-256 only, no secret material). Re-running against unchanged files re
 and advances nothing. On corruption (invalid JSON/UTF-8/links/modes/rules/settings) the original
 file is never rewritten or deleted, the service still starts with safe defaults, `STATUS.warning`
 and logs name the offending path, and `Store::restore_from_backup(snapshot_dir, file)` restores
-after verifying the manifest checksum. `vpn-fail-closed=1` is preserved on disk but reported as
-inactive (no false protection).
+after verifying the manifest checksum. `vpn-fail-closed=1` is preserved and used on macOS for the
+VPN loss detector; on other platforms it is reported as macOS-only/inactive (no false protection).
 
 ## Proxy, subscriptions, failover, firewall
 
-* Listeners: SOCKS5 on `127.0.0.1:<socks>` (no-auth, CONNECT only; UDP ASSOCIATE is refused with
-  reply `0x07` and an explicit warning; BIND refused `0x07`), HTTP proxy on `127.0.0.1:<http>`
-  (defaults 1080/2080; custom `--port P` gives SOCKS `P`, HTTP `P+1`) supporting `CONNECT` and
-  plain absolute-form `http://` requests (origin-form rewrite, `Proxy-*` headers stripped).
-  Domain names are passed to the engine unresolved (no local direct DNS resolution).
+* Listeners: SOCKS5 on `127.0.0.1:<socks>` (no-auth, CONNECT and UDP ASSOCIATE; BIND refused `0x07`),
+  HTTP proxy on `127.0.0.1:<http>` (defaults 1080/2080; custom `--port P` gives SOCKS `P`, HTTP
+  `P+1`) supporting `CONNECT` and plain absolute-form `http://` requests (origin-form rewrite,
+  `Proxy-*` headers stripped). Domain names are passed to the engine unresolved (no local direct
+  DNS resolution).
+* SOCKS5 UDP ASSOCIATE: replies with a loopback ephemeral UDP relay address, accepts only datagrams
+  from the control connection's peer IP, drops malformed/fragmented packets, evaluates firewall
+  rules per datagram and routes each destination through the selected tunnel link via
+  `connect_udp` (failover/selection applies) — domain destinations (including DNS queries to port
+  53) are forwarded unresolved through the tunnel. Protocols/connectors without UDP relay fail
+  closed with no direct packet leak. Per-destination queues are bounded (256); a slow/idle
+  datagram read times out by dropping the whole session rather than cancelling and reusing a
+  partially-read framed stream. Explicit firewall `allow` rules may route directly as documented.
 * Fail-closed: no links or all dial attempts failing returns SOCKS/HTTP errors (`0x01`/502) and
   closes; there is no direct fallback. Firewall block returns SOCKS `0x02` / HTTP 403.
 * Traffic: byte counters are incremented on both relay directions; active connections carry
@@ -203,24 +233,87 @@ inactive (no false protection).
   with 5 s timeout; timeout (`ok=false`, `delay=0`, `error="timeout..."`) is distinguished from a
   sub-millisecond success (`ok=true`, `delay_ms>=1`, empty error). Selection uses millisecond
   hysteresis (default 50 ms); stale generation results are ignored; profile/settings changes bump
-  generation, reset probes, and close active connections; a wall-clock sleep/wake gap resets probes
-  and connections. Probes only run while proxy mode is active.
+  generation, reset probes, and close active connections; the OS network watcher resets engine
+  network generation, probes and active connections on interface/wake changes, and a wall-clock
+  sleep/wake gap is a fallback. Probes only run while proxy mode is active.
 * Firewall rules (`domain` suffix, `cidr` IPv4/IPv6, `process` name): first match wins, `block`
   drops, `allow` explicitly directs; unknown action/multiple fields/bad CIDR rejected; ids are
   random 128-bit hex; persisted on success only. Process attribution is best-effort (`/proc` on
   Linux, `/usr/sbin/lsof` on macOS); an unresolved process-scoped **block** rule fails closed
   (refuses connections), unresolved allow rules simply stay tunneled.
 
+## TUN / VPN mode (macOS & Linux)
+
+* **Data plane (in-process, no sidecar/subprocess):** `tun-rs` creates an OS TUN device (macOS
+  `utunN`, Linux `singctl0`) with `198.18.0.1/30` + peer `198.18.0.2` and
+  `fdfe:dcba:9876::1/64`; `netstack-smoltcp` terminates TCP/UDP/ICMP from the interface. TCP
+  streams and UDP flows are dialed through `RouteState` (`connect_through` /
+  `connect_udp_through`) using failover/manual selection and the same engine `connect` /
+  `connect_udp` paths as proxy mode; firewall rules apply per TCP connection/UDP datagram (block
+  drops, explicit `allow` may use direct sockets with family-correct loopback/wildcard binds,
+  everything else tunnels and fails closed on engine/protocol errors with no direct fallback).
+  Traffic counters feed `TRAFFIC` in VPN mode; no local SOCKS/HTTP listener is started just for
+  VPN mode.
+* **DNS through the tunnel:** TCP/UDP traffic is captured by the TUN netstack. UDP port 53 queries
+  to any resolver are intercepted: proxy server hostnames are pre-resolved before route setup and
+  answered locally from a synthetic DNS response (preventing recursive proxy-host resolution),
+  while all other DNS queries are forwarded through the tunnel via `connect_udp` to the configured
+  upstream resolver (`1.1.1.1:53` default), never sent direct. No OS resolver files are mutated
+  (least privilege); a pending platform DNS rollback journal is restored before start and the
+  platform shutdown cleanup runs at teardown. TCP DNS follows the ordinary TCP tunnel path.
+* **Route protection / loop avoidance / transaction:** production `SystemVpnOs` calls the platform
+  `VpnOsController::preflight()` (physical egress, pending DNS journal, strictly owned orphan TUN
+  cleanup), resolves every proxy server endpoint, and installs bypass host routes for those egress
+  IPs via the physical gateway/interface *first* (resolved hostnames are pinned for synthetic DNS),
+  then split default routes `0.0.0.0/1` + `128.0.0.0/1` and `::/1` + `8000::/1` via the TUN
+  (macOS `/sbin/route`, Linux `ip route` through the platform audited `CommandRunner` seam; never
+  shells out to a proxy/engine binary). Only route adds that succeeded are recorded as owned; a
+  failed add rolls back owned adds and aborts VPN start. Teardown cancels data-plane tasks, rolls
+  back only owned routes before dropping the TUN handle, and runs platform `shutdown_cleanup`;
+  rollback errors are returned and keep ownership for retry. Privileges are checked before any OS
+  query or TUN creation; `SINGCTL_DISABLE_TUN=1` hard-refuses TUN creation even as root.
+* **Lifecycle & fail-closed:** `Service::set_mode("vpn")` (and `--vpn`/autostart `vpn`) starts the
+  session, switches off proxy listeners/sysproxy as needed, advertises mode `vpn`, and restarts the
+  VPN transaction on profile/settings changes and network-change/wake resets. Platform
+  `VpnLossDetector` implements the macOS fail-closed rule (3 s grace, two missing checks):
+  `--vpn-fail-closed` / `VPNFailClosed=true` creates a separate emergency blocking TUN with split
+  routes that drops every packet (including proxy endpoints) and sets `protection_active` plus the
+  platform best-effort warning; losing the blocking TUN reports `WARNING_BLOCKING_LOST` and stops
+  VPN. Without the option, confirmed tunnel loss stops the data plane and reports an explicit
+  unprotected failure; it never falls back direct. Failure to create/route the blocking TUN is
+  reported as unprotected failure, never as protection.
+* **Injected test seams:** `VpnDeps` (`TunProvider` + `VpnOs`) isolates device and OS operations.
+  All root tests use an in-memory fake TUN channel and fake OS (no TUN device, route/DNS command
+  or privileged port), set `SINGCTL_DISABLE_TUN=1` for CLI child tests, and cover DNS/UDP transfer,
+  firewall allow/block, TCP relay, no-link/no-direct-leak, preflight journal/orphan cleanup,
+  route transaction rollback/failure, cleanup errors, wake reset, Service mode lifecycle and macOS
+  fail-closed blocking-TUN state transitions.
+
 ## Known limitations / missing acceptance cases (honest gaps)
 
-1. **VPN/TUN mode is not implemented in this crate.** `MODE vpn`, `--vpn`, autostart `vpn`,
-   `--vpn-fail-closed` and settings `VPNFailClosed=true` fail with explicit errors and never claim
-   protection; TUN handshake/route/DNS/Cisco/System Extension/3 s fail-closed tests remain missing.
-2. **UDP/DNS.** The shared engine stream contract (`connect`) is TCP-stream only; SOCKS5 UDP
-   ASSOCIATE is refused with `0x07`. No UDP relay, DNS proxy/DoH bootstrap, or UDP firewall path is
-   exposed by the root service. Engine crate has additional datagram APIs but is not wired here.
-3. **Network change detection.** No OS route/interface watcher is wired; only sleep/wake clock jump
-   resets probes/connections and profile/settings changes reset paths/pools.
+1. **VPN/TUN acceptance limits.** The native TUN/VPN data plane, route transaction, DNS
+   interception, lifecycle and fail-closed state machine are implemented and exercised with fake
+   device/injected OS tests, but real privileged acceptance was not run in this environment
+   (default tests set `SINGCTL_DISABLE_TUN=1` and never create TUN devices or change OS routes).
+   Real macOS `utunN`/route/DNS resolver behavior, Linux TUN/CAP_NET_ADMIN/`ip route` and
+   systemd-resolved stub resolver loopback source behavior, real IPv6 routing, real sleep/wake,
+   Cisco/VPN coexistence, per-app System Extension routing and live throughput need a disposable
+   VM/manual acceptance pass with privileges. VPN requires macOS root or Linux root/CAP_NET_ADMIN;
+   the GUI never runs as root.
+2. **UDP/DNS limits.** SOCKS5 UDP ASSOCIATE and TUN UDP both forward unresolved domain destinations
+   through the engine datagram API with firewall evaluation and fail-closed unsupported-protocol
+   handling. TUN DNS interception covers UDP/53 through the tunnel with synthetic answers for
+   pre-resolved proxy endpoints; TCP DNS falls back to ordinary TCP tunneling to the original
+   resolver address. There is no DoH/bootstrap resolver, no OS resolver mutation, and protocols
+   whose engine UDP path is unsupported (e.g. AnyTLS UoT) fail explicitly rather than leaking
+   direct. Network-change OS DNS cache flushing is not invoked by the root watcher; the engine's
+   process DNS cache/pools, active connections and VPN routes are reset/restarted.
+3. **Network change detection.** With the `platform` feature the service polls the platform
+   network snapshot monitor (read-only interface/route queries) every 5 s and resets engine
+   generation, active connections, probes and active VPN sessions on wake/interface changes;
+   without `platform` only the wall-clock sleep/wake fallback applies (and VPN mode itself requires
+   the platform feature). Hermetic tests disable the OS watcher via
+   `SINGCTL_DISABLE_NETWORK_WATCH=1` and exercise the reset path directly.
 4. **Per-process console capture.** `CONSOLE-POLL` ring exists, but platform-launched children
    inherit the daemon's stdout/stderr (log file) rather than being tagged into the ring, because the
    unframed platform handle API has no output callback; `CONSOLE-POLL` therefore returns `[]` in
@@ -253,46 +346,64 @@ inactive (no false protection).
    simulated running-off/proxy/empty-profile restart states. Actual signed download/install/
    rollback against mocked GitHub is owned by `singctl-update` and was not run end-to-end here; no
    release trust key is embedded by this crate.
-9. **Engine checkpoint.** This QA manifest intentionally excludes `rust/engine`; proxy/VPN modes
-   fail closed with `ENGINE_UNAVAILABLE_MESSAGE` and `STATUS.warning` reports it. Injection-based
-   proxy/failover/firewall tests use explicit loopback mock connectors (`ProxyManager`/`RouteState`
-   and `Service::open_with_connector`); a single test verifies `SystemConnector` fails closed
-   without the engine. Real protocol handshake parity belongs to `singctl-engine` and must be
-   re-run after applying `rust/compat/engine-reintegration.toml` + `engine_bridge_wired.rs`.
-   `--man` describes the Rust implementation, GUI/preview/daemon guard, fail-closed unavailable
-   engine behavior and limitations while retaining all v1.17 flag documentation for parity.
+9. **Engine integration.** The default manifest links `rust/engine`; real-engine root tests use a
+   synthetic loopback VLESS server to exercise `SystemConnector` TCP CONNECT, SOCKS5 UDP ASSOCIATE
+   with an unresolved DNS domain through the tunnel, fail-closed unsupported UDP relay (no direct
+   leak), `Service` proxy lifecycle, and network-reset closing active connections. Protocol/QUIC
+   parity and all engine transport interop are covered by the engine crate's own tests; XTLS
+   Vision, unsupported flows and feature combinations fail closed with specific errors. A
+   `--no-default-features` build excludes the engine and preserves the explicit unavailable
+   warning/errors. `--man` describes the Rust implementation, GUI/preview/daemon guard, default
+   engine linkage and remaining limitations while retaining all v1.17 flag documentation for parity.
 10. **Log/sensitive data.** Service/error/log output is redacted for share links, UUIDs, WireGuard
     private keys and subscription URL path/query tokens; `singbox.log` is created 0644 (matching
     v1.17 convenience) while config/state/subscription/profile/socket files are 0600.
 
 ## Actual local evidence
 
-Commands run from `rust/` with isolated temp dirs and loopback-only mocks (no real configs,
-running `singctl`, credentials, live services, signing, installation or network changes):
+Commands run from `rust/` with `CARGO_BUILD_JOBS=3`, isolated temp dirs/HOME and synthetic data.
+Default tests set `SINGCTL_DISABLE_TUN=1`/`SINGCTL_DISABLE_NETWORK_WATCH=1` for CLI children and use
+in-memory fake TUN/OS components; no real TUN device, route/DNS/OS setting, live service, config,
+credential, signing, installation, external DNS/dial or privileged port is touched.
 
 ```sh
-CARGO_BUILD_JOBS=3 cargo test --locked --no-default-features --features ui,platform,update
-# cli_service_e2e: 13 passed (CLI flags/errors, foreground + daemon lifecycle, 43 verbs contract and
-#   side-effect-free platform dispatch, subscriptions with loopback HTTP mock, failover selection
-#   persistence, firewall CRUD, logs/attach/no-save/Clash toggle, migration/corruption startup,
-#   daemon race, no-secret argv, update CLI dispatch, UI/Finder launch dispatch + packaging
-#   template + symlink CLI checks, GUI/Finder preview no-service/files/settings, on-demand daemon
-#   off guard despite persisted proxy/autostart, consent-safe update errors, silent scheduled
-#   update check, engine-missing fail-closed + update restart off/empty states)
+CARGO_BUILD_JOBS=3 cargo test --offline --locked
+# default features (engine, ui, platform, update): 51 passed, 0 failed
+# lib unit tests: 5 passed (direct UDP family/wildcard bind mapping, macOS/Linux route command
+#   layouts with split routes + egress bypass, synthetic DNS answers for pre-resolved proxy hosts,
+#   TCP relay through tunnel + cancel + firewall block)
+# cli_service_e2e: 14 passed (CLI flags/errors, foreground + daemon lifecycle, 43 verbs, platform
+#   dispatch, subscriptions mock, failover selection, firewall CRUD, logs/attach/no-save, migration/
+#   corruption, daemon race/no-secret argv, update CLI dispatch/consent/silent auto, UI/Finder
+#   dispatch/preview no effects, on-demand daemon off guard, autostart normal launch vs update mode
+#   restore, real-engine + no-engine mode contract)
 # firewall_settings: 3 passed
-# protocol_sub: 9 passed (link protocols, subscription formats/meta, mixed profile + WireGuard)
-# proxy_e2e: 5 passed (SOCKS/HTTP CONNECT/plain HTTP relay, traffic, connections, Clash API auth,
-#   fail-closed no-direct-leak, firewall allow/block, UDP refusal, failover/hysteresis/timeout,
-#   mock probe fast vs timeout, SystemConnector unavailable fail-closed, explicit mock-connector
-#   Service proxy lifecycle)
-# store_migration: 6 passed (legacy import/backup/permissions/unknown fields, Go escaping,
-#   corruption preservation/recovery, checksum restore, symlink refusal, invalid settings/state)
+# protocol_sub: 9 passed
+# proxy_e2e: 9 passed (SOCKS/HTTP CONNECT/plain HTTP, traffic/connections/Clash API auth, fail-closed
+#   no-direct-leak/firewall, UDP unsupported connector fail-closed no leak, VLESS flow unsupported UDP feature
+#   fail-closed, failover/hysteresis/timeout, real-engine VLESS loopback TCP + UDP ASSOCIATE
+#   DNS-through-tunnel incl. second datagram, IPv6 direct-allow UDP socket-family test, real-engine
+#   Service proxy lifecycle + network reset, explicit mock Service lifecycle)
+# store_migration: 6 passed
+# vpn_e2e: 5 passed (fake TUN + fake OS: UDP DNS-through-tunnel and UDP transfer, firewall block,
+#   route transaction/teardown, no-link/no-direct-leak, preflight pending-DNS journal + orphan
+#   cleanup + route/TUN failure fail-closed + rollback failure retry + cleanup error reporting,
+#   direct explicit-allow UDP, macOS fail-closed loss monitor + emergency blocking TUN state,
+#   Service VPN mode lifecycle + wake/network reset rebuilding routes + MODE off rollback)
+
+CARGO_BUILD_JOBS=3 cargo test --offline --locked --no-default-features
+# no engine/ui/platform/update: 42 passed, 0 failed (lib 5, cli_service_e2e 13, firewall_settings 3,
+#   protocol_sub 9, proxy_e2e 6 incl. SystemConnector unavailable + IPv6 direct allow, store 6)
+# vpn_e2e is empty without the engine feature; VPN mode reports the explicit unavailable error.
 ```
 
-Observed local results (this QA checkpoint): `cargo test --locked --no-default-features --features
-ui,platform,update` **36/36 passed**; `cargo build --no-default-features --features ui,platform,update`
-(and default alias) succeeded for `rust/target/debug/singctl`; `cargo clippy --all-targets` completed
-with no errors (style warnings only); `rustfmt --edition 2024` was run on owned `src/*.rs` and
-`tests/*.rs` only, and trailing whitespace was stripped from owned README/compat/Cargo files.
-`rust/Cargo.lock` contains no `singctl-engine` package and `rust/Cargo.toml` has no engine path
-reference. `rust/engine` was neither inspected nor built. A release rebuild was not run in this turn.
+Observed final local results: `cargo build --offline --locked` succeeded for
+`rust/target/debug/singctl` (`--version` → `1.18.0-dev.0`); strict
+`cargo clippy --offline --all-targets -- -D warnings` finishes cleanly with zero warnings/errors in
+owned code (also clean with `--no-default-features`); `rustfmt --edition 2024 --check` passes for
+owned `src/*.rs` and `tests/*.rs`; trailing whitespace was stripped from owned README/compat/Cargo
+files. `rust/Cargo.lock` includes `singctl-engine`, `singctl-update`, `singctl-platform`,
+`singctl-ui`, `tun-rs`, `netstack-smoltcp`, `futures` and their locked dependencies.
+Sibling crates (`engine`, `ui`, `platform`, `update`) were neither edited nor formatted by this
+pass. Release build, real privileged TUN/routing/DNS VM acceptance, signed update install/rollback
+and live GUI testing were not run in this environment.

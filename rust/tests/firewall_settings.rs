@@ -138,36 +138,46 @@ fn settings_wire_format_and_validation() {
     assert!(old.autostart_mode.is_empty());
 
     let bad = |v: Settings| -> bool { v.validate().is_err() };
-    let mut s = Settings::default();
-    s.clash_enabled = true;
-    s.clash_addr = "127.0.0.1:9090".into();
-    s.socks_port = 65535;
-    assert!(bad(s));
-    let mut s = Settings::default();
-    s.clash_enabled = true;
-    s.clash_addr = String::new();
-    assert!(bad(s));
-    let mut s = Settings::default();
-    s.clash_enabled = true;
-    s.clash_addr = "not-an-address".into();
-    assert!(bad(s));
-    let mut s = Settings::default();
-    s.urltest_interval = "soon".into();
-    assert!(bad(s));
-    let mut s = Settings::default();
-    s.urltest_tolerance = -1;
-    assert!(bad(s));
-    let mut s = Settings::default();
-    s.autostart_mode = "maybe".into();
-    assert!(bad(s));
+    assert!(bad(Settings {
+        clash_enabled: true,
+        clash_addr: "127.0.0.1:9090".into(),
+        socks_port: 65535,
+        ..Default::default()
+    }));
+    assert!(bad(Settings {
+        clash_enabled: true,
+        clash_addr: String::new(),
+        ..Default::default()
+    }));
+    assert!(bad(Settings {
+        clash_enabled: true,
+        clash_addr: "not-an-address".into(),
+        ..Default::default()
+    }));
+    assert!(bad(Settings {
+        urltest_interval: "soon".into(),
+        ..Default::default()
+    }));
+    assert!(bad(Settings {
+        urltest_tolerance: -1,
+        ..Default::default()
+    }));
+    assert!(bad(Settings {
+        autostart_mode: "maybe".into(),
+        ..Default::default()
+    }));
     if !cfg!(target_os = "macos") {
-        let mut s = Settings::default();
-        s.vpn_fail_closed = Some(true);
-        assert!(bad(s));
+        assert!(bad(Settings {
+            vpn_fail_closed: Some(true),
+            ..Default::default()
+        }));
     }
-    let mut ok = Settings::default();
-    ok.autostart_mode = "off".into();
-    ok.validate().unwrap();
+    Settings {
+        autostart_mode: "off".into(),
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
 }
 
 #[test]

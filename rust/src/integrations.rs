@@ -62,6 +62,17 @@ pub fn platform_startup_restore(config_dir: &Path) -> Result<bool, String> {
     }
 }
 
+#[cfg(feature = "platform")]
+pub fn platform_vpn_controller(
+    config_dir: &Path,
+) -> Result<std::sync::Arc<singctl_platform::vpn::VpnOsController>, String> {
+    let platform = platform_cache::get(config_dir)?;
+    platform
+        .vpn_controller()
+        .cloned()
+        .ok_or_else(|| "platform VPN controller is unavailable in this build".to_string())
+}
+
 pub fn platform_sysproxy_resume(config_dir: &Path) -> Result<(), String> {
     #[cfg(feature = "platform")]
     {

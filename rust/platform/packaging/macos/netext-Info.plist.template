@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- singctl-managed native Rust Network Extension bundle -->
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>singctl Proxy Extension</string>
+    <key>CFBundleExecutable</key>
+    <string>singctl-netext</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.singctl.proxy.netext</string>
+    <key>CFBundleName</key>
+    <string>SingctlNetExt</string>
+    <key>CFBundlePackageType</key>
+    <string>SYSX</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>NetworkExtension</key>
+    <dict>
+        <key>NEMachServiceName</key>
+        <string>__MACH_SERVICE__</string>
+        <key>NEProviderClasses</key>
+        <dict>
+            <key>com.apple.networkextension.app-proxy</key>
+            <string>SingctlTransparentProxyProvider</string>
+        </dict>
+    </dict>
+</dict>
+</plist>

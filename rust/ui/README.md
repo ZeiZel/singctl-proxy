@@ -58,6 +58,17 @@ GUI sidecar, TUI, web view or shell is required.
   never close the old GUI; the latter show an `InstalledNotRestarted` warning
   instead of a retry-install button. Daemon state is not modified by the UI:
   the updater preserves running/stopped state and the old GUI only exits.
+- Confirmed installation uses the direct `singctl-update` production API from
+  a worker thread (`RuntimeOptions::production()` plus only `progress` and
+  `cancel`), while check/later/skip keep the shared CLI bridge and synthetic
+  mocks can inject a CLI or fake installer. Progress events are copied into a
+  bounded queue drained by the UI tick (raw updater text is not forwarded);
+  the 400 px popup shows localized Russian stage labels, numeric download
+  progress/bar and real pre-replacement cancellation. Cancel is disabled once
+  the updater enters replacement/verification/restart stages; success, clean
+  cancellation, late-cancel success and rollback failures are reported
+  distinctly. Consent places the primary action on its own row with «Позже»
+  and «Пропустить версию» on the second row, with keyboard focus preserved.
 - Modals are single-instance: an update offer arriving while a confirm/rename
   modal is open is queued and promoted only after that modal closes; manual
   checks still return postponed offers. Synchronous dialogs restore focus to
@@ -149,8 +160,10 @@ CARGO_BUILD_JOBS=3 cargo build --release --example preview
 The unit suite uses only temp directories, synthetic payloads, loopback Unix
 socket fakes and synthetic shell helpers for the update CLI, fake daemon and
 fake relaunched GUI (no real GUI, service, updater, network or user directory
-is invoked). Current suite: 66 tests covering state/actions, update JSON
-cross-boundary parsing, relaunch success/failure/postpone/preview paths, Linux
+is invoked). Current suite: 73 tests covering state/actions, update JSON
+cross-boundary parsing, direct progress/cancel (safe cancellation, unsafe-stage
+cancel disabled/late flag ignored, localized outcomes, rollback-error
+classification), relaunch success/failure/postpone/preview paths, Linux
 deleted-path normalization, consent/modal/focus policy, on-demand daemon start
 (single/concurrent, read-only non-start, failure) and secret redaction.
 
@@ -164,11 +177,11 @@ deleted-path normalization, consent/modal/focus policy, on-demand daemon start
   launch was performed (explicitly forbidden in this task). State/action tests
   cover logic; visual screenshot acceptance, keyboard/focus behaviour under a
   real event loop and native tray clicks still need the acceptance harness.
-- The update CLI contract only returns a final JSON reply (`installed` /
-  `deferred` / `error`). The dialog shows the stages and an indeterminate busy
-  state, but numeric download progress and cancellation before replacement
-  require backend progress/cancel support; the UI intentionally disables
-  closing while installation is in flight instead of pretending it can cancel.
+- Cancellation is intentionally available only before replacement; once the
+  updater enters `replacing`/verification/restart the control is disabled and
+  late requests are reported as outrun rather than cancelling. Synthetic CLI
+  helper installs have no progress/cancel API and show an indeterminate phase;
+  production confirmed installs use the direct `singctl-update` API.
 - Chromium-style Linux X11 compositor detection is intentionally conservative
   (solid fallback on X11, translucent on Wayland).
 - A second `singctl gui` launch while the window is hidden relies on the

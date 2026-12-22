@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::backend::{
     AppsData, ConnectionsData, KeysData, LogsData, OperationKind, OverviewData, ProxiesData,
-    Request, Response, SysProxyData, UpdateActionKind,
+    Request, Response, SysProxyData, UpdateActionKind, UpdateProgressEvent,
 };
 use crate::control::redact_log_line;
 use crate::prefs::{LogLevelFilter, UiPrefs};
@@ -216,11 +216,110 @@ pub struct ConfirmDialog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStage {
+    Preparing,
+    Downloading,
+    Staging,
+    StoppingService,
+    Replacing,
+    Verifying,
+    RestartingService,
+    Complete,
+    Unknown,
+}
+
+impl UpdateStage {
+    pub fn from_wire(stage: &str) -> Self {
+        match stage {
+            "" => UpdateStage::Preparing,
+            "downloading" => UpdateStage::Downloading,
+            "staging" => UpdateStage::Staging,
+            "stopping_service" => UpdateStage::StoppingService,
+            "replacing" => UpdateStage::Replacing,
+            "verifying_new_version" => UpdateStage::Verifying,
+            "restarting_service" => UpdateStage::RestartingService,
+            "complete" => UpdateStage::Complete,
+            _ => UpdateStage::Unknown,
+        }
+    }
+
+    pub fn label_ru(self) -> &'static str {
+        match self {
+            UpdateStage::Preparing => "Подготовка к установке",
+            UpdateStage::Downloading => "Загрузка обновления",
+            UpdateStage::Staging => "Проверка подписи и подготовка пакета",
+            UpdateStage::StoppingService => "Остановка службы",
+            UpdateStage::Replacing => "Замена установленной версии",
+            UpdateStage::Verifying => "Проверка новой версии",
+            UpdateStage::RestartingService => "Перезапуск службы",
+            UpdateStage::Complete => "Установка завершена",
+            UpdateStage::Unknown => "Выполнение установки",
+        }
+    }
+
+    /// Cancellation is safe until the updater starts replacing the installed
+    /// unit. Unknown future stages fail closed: cancel is disabled.
+    pub fn cancel_allowed(self) -> bool {
+        matches!(
+            self,
+            UpdateStage::Preparing
+                | UpdateStage::Downloading
+                | UpdateStage::Staging
+                | UpdateStage::StoppingService
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateProgressState {
+    pub stage: UpdateStage,
+    pub downloaded: Option<u64>,
+    pub total: Option<u64>,
+}
+
+impl Default for UpdateProgressState {
+    fn default() -> Self {
+        Self {
+            stage: UpdateStage::Preparing,
+            downloaded: None,
+            total: None,
+        }
+    }
+}
+
+impl UpdateProgressState {
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total?;
+        if total == 0 {
+            return None;
+        }
+        let downloaded = self.downloaded.unwrap_or(0).min(total);
+        Some((downloaded as f64 / total as f64) as f32)
+    }
+
+    pub fn progress_text_ru(&self) -> Option<String> {
+        let total = self.total?;
+        let downloaded = self.downloaded?;
+        if total == 0 {
+            return None;
+        }
+        let percent = ((downloaded.min(total) as f64 / total as f64) * 100.0).round() as u32;
+        Some(format!(
+            "{} из {} · {}%",
+            format_bytes(downloaded.min(i64::MAX as u64) as i64),
+            format_bytes(total.min(i64::MAX as u64) as i64),
+            percent
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateFocus {
-    Later,
     Install,
+    Later,
     Skip,
     Retry,
+    Cancel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,6 +330,8 @@ pub enum UpdatePhase {
     /// Installation succeeded, but verifying or spawning the new GUI failed.
     /// The old GUI stays open and never auto-closes in this state.
     InstalledNotRestarted(String),
+    /// Cancelled before replacement; the updater kept/restored the old version.
+    Cancelled(String),
     Error(String),
 }
 
@@ -239,6 +340,8 @@ pub struct UpdateDialogState {
     pub offer: UpdateCheck,
     pub phase: UpdatePhase,
     pub focus: UpdateFocus,
+    pub progress: UpdateProgressState,
+    pub cancel_requested: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2052,6 +2155,8 @@ impl UiState {
                     offer: check,
                     phase: UpdatePhase::Consent,
                     focus: UpdateFocus::Later,
+                    progress: UpdateProgressState::default(),
+                    cancel_requested: false,
                 }));
             }
             "current" => {
@@ -2141,25 +2246,31 @@ impl UiState {
                         message: String,
                         relaunch_started: bool,
                     },
+                    Cancelled(String),
                     Failed(String),
                 }
+                let was_cancel_requested = self
+                    .update_dialog()
+                    .map(|d| matches!(d.phase, UpdatePhase::Installing) && d.cancel_requested)
+                    .unwrap_or(false);
+                let classify_error = |message: String| {
+                    if was_cancel_requested && is_cancel_reply(&message) {
+                        InstallOutcome::Cancelled(localize_cancel_message(&message))
+                    } else {
+                        InstallOutcome::Failed(localize_install_error(&message))
+                    }
+                };
                 let outcome = match result {
                     Ok(reply) if reply.status == "installed" => InstallOutcome::Installed {
                         message: reply.message,
                         relaunch_started: reply.relaunch_started,
                     },
-                    Ok(reply) if reply.status == "error" => {
-                        InstallOutcome::Failed(if reply.message.is_empty() {
-                            "Установка обновления завершилась ошибкой".into()
-                        } else {
-                            reply.message
-                        })
-                    }
+                    Ok(reply) if reply.status == "error" => classify_error(reply.message),
                     Ok(reply) => InstallOutcome::Failed(format!(
                         "Неожиданный статус установки: {}",
                         reply.status
                     )),
-                    Err(err) => InstallOutcome::Failed(err),
+                    Err(err) => classify_error(err),
                 };
                 self.update_relaunch_requested = false;
                 match outcome {
@@ -2175,6 +2286,7 @@ impl UiState {
                         self.queued_update_offer = None;
                         if let Some(Dialog::Update(d)) = &mut self.dialog {
                             d.phase = UpdatePhase::Installed(message.clone());
+                            d.cancel_requested = false;
                         }
                         self.update_error = None;
                         self.update_result_text = Some(message.clone());
@@ -2196,8 +2308,24 @@ impl UiState {
                         self.queued_update_offer = None;
                         if let Some(Dialog::Update(d)) = &mut self.dialog {
                             d.phase = UpdatePhase::InstalledNotRestarted(message.clone());
+                            d.cancel_requested = false;
                         }
                         // Do not quit the old GUI: relaunch did not succeed.
+                        self.update_relaunch_requested = false;
+                        self.update_error = None;
+                        self.update_result_text = Some(message.clone());
+                        self.notice = Some(Notice {
+                            kind: NoticeKind::Info,
+                            text: message,
+                        });
+                    }
+                    InstallOutcome::Cancelled(message) => {
+                        if let Some(Dialog::Update(d)) = &mut self.dialog {
+                            d.phase = UpdatePhase::Cancelled(message.clone());
+                            d.focus = UpdateFocus::Later;
+                            d.cancel_requested = false;
+                            d.progress = UpdateProgressState::default();
+                        }
                         self.update_relaunch_requested = false;
                         self.update_error = None;
                         self.update_result_text = Some(message.clone());
@@ -2210,6 +2338,7 @@ impl UiState {
                         if let Some(Dialog::Update(d)) = &mut self.dialog {
                             d.phase = UpdatePhase::Error(err.clone());
                             d.focus = UpdateFocus::Retry;
+                            d.cancel_requested = false;
                         }
                         self.update_relaunch_requested = false;
                         self.update_error = Some(err.clone());
@@ -2248,7 +2377,60 @@ impl UiState {
         }
     }
 
-    /// Called by the UI worker drain. True only when an explicit, confirmed
+    /// Applies one progress event from the direct updater worker. Only an
+    /// in-flight install consumes progress; stale events are ignored.
+    pub fn apply_update_progress(&mut self, event: UpdateProgressEvent) -> bool {
+        let Some(Dialog::Update(dialog)) = &mut self.dialog else {
+            return false;
+        };
+        if !matches!(dialog.phase, UpdatePhase::Installing) {
+            return false;
+        }
+        dialog.progress = UpdateProgressState {
+            stage: UpdateStage::from_wire(&event.stage),
+            downloaded: event.downloaded,
+            total: event.total,
+        };
+        true
+    }
+
+    pub fn update_cancel_allowed(&self) -> bool {
+        match &self.dialog {
+            Some(Dialog::Update(dialog)) if matches!(dialog.phase, UpdatePhase::Installing) => {
+                dialog.progress.stage.cancel_allowed() && !dialog.cancel_requested
+            }
+            _ => false,
+        }
+    }
+
+    /// Requests pre-replacement cancellation once. Returns false when the
+    /// phase is not Installing, cancellation was already requested, or the
+    /// updater has reached the unsafe replacement/verification stage.
+    pub fn request_update_cancel(&mut self) -> bool {
+        let Some(Dialog::Update(dialog)) = &mut self.dialog else {
+            return false;
+        };
+        if !matches!(dialog.phase, UpdatePhase::Installing)
+            || dialog.cancel_requested
+            || !dialog.progress.stage.cancel_allowed()
+        {
+            return false;
+        }
+        dialog.cancel_requested = true;
+        true
+    }
+
+    pub fn update_cancel_was_outrun(&self) -> bool {
+        matches!(
+            &self.dialog,
+            Some(Dialog::Update(dialog))
+                if matches!(dialog.phase, UpdatePhase::Installing)
+                    && dialog.cancel_requested
+                    && !dialog.progress.stage.cancel_allowed()
+        )
+    }
+
+    /// Called by the UI worker drain. True only when an explicit, confirmed    /// Called by the UI worker drain. True only when an explicit, confirmed
     /// installation succeeded, the post-install executable was verified and
     /// the new GUI process was spawned successfully.
     pub fn take_update_relaunch_request(&mut self) -> bool {
@@ -2276,6 +2458,8 @@ impl UiState {
             offer,
             phase: UpdatePhase::Consent,
             focus: UpdateFocus::Later,
+            progress: UpdateProgressState::default(),
+            cancel_requested: false,
         }));
         true
     }
@@ -2317,7 +2501,9 @@ impl UiState {
         };
         let order: &[UpdateFocus] = match dialog.phase {
             UpdatePhase::Consent => &[UpdateFocus::Later, UpdateFocus::Install, UpdateFocus::Skip],
-            UpdatePhase::Error(_) => &[UpdateFocus::Later, UpdateFocus::Retry],
+            UpdatePhase::Error(_) | UpdatePhase::Cancelled(_) => {
+                &[UpdateFocus::Later, UpdateFocus::Retry]
+            }
             UpdatePhase::Installing
             | UpdatePhase::Installed(_)
             | UpdatePhase::InstalledNotRestarted(_) => return,
@@ -2335,7 +2521,10 @@ impl UiState {
         let Some(Dialog::Update(dialog)) = &self.dialog else {
             return None;
         };
-        if !matches!(dialog.phase, UpdatePhase::Consent | UpdatePhase::Error(_)) {
+        if !matches!(
+            dialog.phase,
+            UpdatePhase::Consent | UpdatePhase::Error(_) | UpdatePhase::Cancelled(_)
+        ) {
             return None;
         }
         let token = dialog.offer.token.clone();
@@ -2353,6 +2542,9 @@ impl UiState {
         self.generation = epoch;
         if let Some(Dialog::Update(d)) = &mut self.dialog {
             d.phase = UpdatePhase::Installing;
+            d.progress = UpdateProgressState::default();
+            d.cancel_requested = false;
+            d.focus = UpdateFocus::Cancel;
         }
         Some(req)
     }
@@ -2367,7 +2559,7 @@ impl UiState {
                 self.dialog = None;
                 None
             }
-            UpdatePhase::Consent | UpdatePhase::Error(_) => {
+            UpdatePhase::Consent | UpdatePhase::Error(_) | UpdatePhase::Cancelled(_) => {
                 let token = dialog.offer.token.clone();
                 let req = Request::UpdateLater(token.clone());
                 self.begin_request(&req)?;
@@ -2402,6 +2594,7 @@ impl UiState {
             UpdateFocus::Later => self.update_dialog_defer_request(),
             UpdateFocus::Install | UpdateFocus::Retry => self.update_dialog_install_request(),
             UpdateFocus::Skip => self.update_dialog_skip_request(),
+            UpdateFocus::Cancel => None,
         }
     }
 
@@ -2414,6 +2607,44 @@ impl UiState {
             }
             None => None,
         }
+    }
+}
+
+fn is_cancel_reply(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("rollback failed") || lower.contains("откат") {
+        return false;
+    }
+    lower.contains("cancelled before installation")
+        || lower.contains("update cancelled")
+        || lower.contains("отмен")
+}
+
+fn localize_cancel_message(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("previous version") || lower.contains("предыдущая версия") {
+        "Обновление отменено до замены. Предыдущая версия сохранена.".into()
+    } else {
+        "Обновление отменено до замены установки.".into()
+    }
+}
+
+fn localize_install_error(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return "Установка обновления завершилась ошибкой".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("rollback failed") {
+        return format!("Ошибка установки и отката: {trimmed}");
+    }
+    if trimmed.starts_with("Ошибка")
+        || trimmed.starts_with("Не удалось")
+        || trimmed.starts_with("Служба")
+    {
+        trimmed.to_string()
+    } else {
+        format!("Ошибка установки: {trimmed}")
     }
 }
 
@@ -3381,7 +3612,10 @@ mod tests {
             2,
         );
         let d = s.update_dialog().unwrap();
-        assert_eq!(d.phase, UpdatePhase::Error("не хватает места".into()));
+        assert_eq!(
+            d.phase,
+            UpdatePhase::Error("Ошибка установки: не хватает места".into())
+        );
         assert_eq!(d.focus, UpdateFocus::Retry);
         let retry = s.update_dialog_activate_focus().unwrap();
         assert_eq!(retry, Request::UpdateInstall("tok".into()));
@@ -3886,6 +4120,252 @@ mod tests {
             4,
         );
         assert!(s.update_dialog().is_none());
+        assert!(!s.take_update_relaunch_request());
+    }
+    fn open_installing_state() -> UiState {
+        let mut s = state_connected();
+        let offer = UpdateCheck {
+            status: "available".into(),
+            version: "1.19.0".into(),
+            current: "1.18.0".into(),
+            size: 100,
+            token: "tok-progress".into(),
+            notes: "N".into(),
+            url: "https://github.com/ZeiZel/singctl-proxy/releases/tag/v1.19.0".into(),
+            ..Default::default()
+        };
+        let req = s
+            .begin_request(&Request::UpdateCheck { auto: false })
+            .unwrap();
+        s.apply_response(
+            req,
+            Response::UpdateCheck {
+                auto: false,
+                result: Ok(offer),
+            },
+            1,
+        );
+        let req = s.update_dialog_install_request().unwrap();
+        assert_eq!(req, Request::UpdateInstall("tok-progress".into()));
+        s
+    }
+
+    #[test]
+    fn progress_stage_labels_fraction_and_localized_fraction_text() {
+        assert_eq!(
+            UpdateStage::from_wire("downloading").label_ru(),
+            "Загрузка обновления"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("staging").label_ru(),
+            "Проверка подписи и подготовка пакета"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("stopping_service").label_ru(),
+            "Остановка службы"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("replacing").label_ru(),
+            "Замена установленной версии"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("verifying_new_version").label_ru(),
+            "Проверка новой версии"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("restarting_service").label_ru(),
+            "Перезапуск службы"
+        );
+        assert_eq!(
+            UpdateStage::from_wire("complete").label_ru(),
+            "Установка завершена"
+        );
+        assert!(!UpdateStage::from_wire("future_unknown_stage").cancel_allowed());
+        assert_eq!(
+            UpdateStage::from_wire("future_unknown_stage").label_ru(),
+            "Выполнение установки"
+        );
+        for safe in ["", "downloading", "staging", "stopping_service"] {
+            assert!(UpdateStage::from_wire(safe).cancel_allowed());
+        }
+        for unsafe_stage in [
+            "replacing",
+            "verifying_new_version",
+            "restarting_service",
+            "complete",
+        ] {
+            assert!(!UpdateStage::from_wire(unsafe_stage).cancel_allowed());
+        }
+        let progress = UpdateProgressState {
+            stage: UpdateStage::Downloading,
+            downloaded: Some(512),
+            total: Some(1024),
+        };
+        assert_eq!(progress.fraction(), Some(0.5));
+        assert_eq!(
+            progress.progress_text_ru().as_deref(),
+            Some("512 Б из 1.0 КБ · 50%")
+        );
+        let clamped = UpdateProgressState {
+            stage: UpdateStage::Downloading,
+            downloaded: Some(2048),
+            total: Some(1024),
+        };
+        assert_eq!(clamped.fraction(), Some(1.0));
+        assert_eq!(UpdateProgressState::default().progress_text_ru(), None);
+    }
+
+    #[test]
+    fn cancel_before_replacement_reports_localized_cancelled_without_relaunch() {
+        let mut s = open_installing_state();
+        let dialog = s.update_dialog().unwrap();
+        assert_eq!(dialog.focus, UpdateFocus::Cancel);
+        assert_eq!(dialog.progress.stage, UpdateStage::Preparing);
+        assert!(s.update_cancel_allowed());
+
+        assert!(s.apply_update_progress(UpdateProgressEvent {
+            stage: "downloading".into(),
+            downloaded: Some(50),
+            total: Some(100),
+        }));
+        let dialog = s.update_dialog().unwrap();
+        assert_eq!(dialog.progress.stage, UpdateStage::Downloading);
+        assert!(dialog.progress.fraction().unwrap() - 0.5 < 0.001);
+        assert!(s.update_cancel_allowed());
+
+        assert!(s.request_update_cancel());
+        assert!(!s.request_update_cancel());
+        let dialog = s.update_dialog().unwrap();
+        assert!(dialog.cancel_requested);
+        assert!(!s.update_cancel_allowed());
+        assert!(!s.update_cancel_was_outrun());
+
+        // Cancellation during service stop is still before replacement.
+        s.apply_update_progress(UpdateProgressEvent {
+            stage: "stopping_service".into(),
+            downloaded: None,
+            total: None,
+        });
+        assert!(!s.update_cancel_was_outrun());
+
+        let epoch = s.generation;
+        s.apply_response(
+            epoch,
+            Response::UpdateAction {
+                kind: UpdateActionKind::Install,
+                result: Ok(UpdateActionReply {
+                    status: "error".into(),
+                    message: "update failed: Update cancelled before installation; previous version kept; previous version 1.18.0 restored".into(),
+                    relaunch_started: false,
+                }),
+            },
+            2,
+        );
+        let dialog = s.update_dialog().unwrap();
+        assert_eq!(
+            dialog.phase,
+            UpdatePhase::Cancelled(
+                "Обновление отменено до замены. Предыдущая версия сохранена.".into()
+            )
+        );
+        assert_eq!(dialog.focus, UpdateFocus::Later);
+        assert!(!s.take_update_relaunch_request());
+        assert!(!s.update_cancel_allowed());
+
+        // Retry resets progress/cancel state and starts a new Installing phase.
+        s.update_dialog_tab(true);
+        assert_eq!(s.update_dialog().unwrap().focus, UpdateFocus::Retry);
+        let retry = s.update_dialog_activate_focus().unwrap();
+        assert_eq!(retry, Request::UpdateInstall("tok-progress".into()));
+        let dialog = s.update_dialog().unwrap();
+        assert_eq!(dialog.phase, UpdatePhase::Installing);
+        assert_eq!(dialog.focus, UpdateFocus::Cancel);
+        assert_eq!(dialog.progress, UpdateProgressState::default());
+        assert!(!dialog.cancel_requested);
+    }
+
+    #[test]
+    fn cancel_disabled_after_replacement_and_outrun_is_reported() {
+        let mut s = open_installing_state();
+        assert!(s.request_update_cancel());
+        assert!(s.apply_update_progress(UpdateProgressEvent {
+            stage: "replacing".into(),
+            downloaded: None,
+            total: None,
+        }));
+        assert!(!s.update_cancel_allowed());
+        assert!(!s.request_update_cancel());
+        assert!(s.update_cancel_was_outrun());
+        let epoch = s.generation;
+        s.apply_response(
+            epoch,
+            Response::UpdateAction {
+                kind: UpdateActionKind::Install,
+                result: Ok(UpdateActionReply {
+                    status: "installed".into(),
+                    message: "Обновление установлено".into(),
+                    relaunch_started: true,
+                }),
+            },
+            3,
+        );
+        assert!(matches!(
+            s.update_dialog().unwrap().phase,
+            UpdatePhase::Installed(_)
+        ));
+        assert!(s.take_update_relaunch_request());
+
+        // Progress events are ignored once the dialog left Installing.
+        assert!(!s.apply_update_progress(UpdateProgressEvent {
+            stage: "downloading".into(),
+            downloaded: Some(10),
+            total: Some(100),
+        }));
+
+        // An unknown future stage disables cancellation conservatively.
+        let mut s = open_installing_state();
+        assert!(s.update_cancel_allowed());
+        s.apply_update_progress(UpdateProgressEvent {
+            stage: "some_new_stage".into(),
+            downloaded: None,
+            total: None,
+        });
+        assert!(!s.update_cancel_allowed());
+        assert!(!s.request_update_cancel());
+        assert_eq!(s.update_dialog().unwrap().focus, UpdateFocus::Cancel);
+    }
+
+    #[test]
+    fn failed_cancel_rollback_is_error_not_clean_cancelled() {
+        let mut s = open_installing_state();
+        assert!(s.request_update_cancel());
+        s.apply_update_progress(UpdateProgressEvent {
+            stage: "replacing".into(),
+            downloaded: None,
+            total: None,
+        });
+        let epoch = s.generation;
+        s.apply_response(
+            epoch,
+            Response::UpdateAction {
+                kind: UpdateActionKind::Install,
+                result: Ok(UpdateActionReply {
+                    status: "error".into(),
+                    message: "update failed: Update cancelled before installation; rollback failed: disk full; backup preserved".into(),
+                    relaunch_started: false,
+                }),
+            },
+            4,
+        );
+        let dialog = s.update_dialog().unwrap();
+        match &dialog.phase {
+            UpdatePhase::Error(message) => {
+                assert!(message.contains("Ошибка установки и отката"));
+                assert!(message.contains("rollback failed"));
+            }
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert_eq!(dialog.focus, UpdateFocus::Retry);
         assert!(!s.take_update_relaunch_request());
     }
 }

@@ -143,14 +143,14 @@ impl RouteState {
             sel.selected = "auto".into();
             return true;
         }
-        if let Some(idx) = parse_tag_index(tag) {
-            if idx < n {
-                let mut sel = self.selection.write().unwrap();
-                sel.auto = false;
-                sel.selected = tag.to_string();
-                sel.active_index = idx;
-                return true;
-            }
+        if let Some(idx) = parse_tag_index(tag)
+            && idx < n
+        {
+            let mut sel = self.selection.write().unwrap();
+            sel.auto = false;
+            sel.selected = tag.to_string();
+            sel.active_index = idx;
+            return true;
         }
         false
     }
@@ -441,6 +441,87 @@ impl RouteState {
             last_err
         ))
     }
+
+    /// Select and connect a UDP relay through the engine. Never falls back to
+    /// direct egress: missing links, unsupported protocol UDP or exhausted
+    /// failover members fail closed with an explicit error.
+    pub async fn connect_udp_through(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<(Box<dyn crate::engine_bridge::UdpRelay>, String), String> {
+        let links = self.links.read().unwrap().clone();
+        if links.is_empty() {
+            return Err("no key or subscription configured — refusing UDP direct fallback".into());
+        }
+        let order: Vec<usize> = if links.len() == 1 {
+            vec![0]
+        } else {
+            let sel = self.selection.read().unwrap().clone();
+            if !sel.auto {
+                match parse_tag_index(&sel.selected) {
+                    Some(idx) if idx < links.len() => vec![idx],
+                    _ => {
+                        return Err(format!(
+                            "selected proxy {:?} is not loaded — retry or switch to auto",
+                            sel.selected
+                        ));
+                    }
+                }
+            } else {
+                let mut idxs: Vec<usize> = (0..links.len()).collect();
+                let probes = if sel.probes.len() == links.len() {
+                    sel.probes.clone()
+                } else {
+                    vec![ProbeResult::default(); links.len()]
+                };
+                idxs.sort_by_key(|&i| {
+                    let p = &probes[i];
+                    if p.ok {
+                        (0u8, p.delay_us)
+                    } else if p.error.is_empty() {
+                        (1u8, i as u64)
+                    } else {
+                        (2u8, i as u64)
+                    }
+                });
+                idxs
+            }
+        };
+        let mut last_err = String::new();
+        for idx in order {
+            let link = &links[idx];
+            let tag = if links.len() == 1 {
+                "proxy".to_string()
+            } else {
+                format!("proxy-{}", idx)
+            };
+            let fut = self
+                .connector
+                .connect_udp(link.clone(), host.to_string(), port);
+            match tokio::time::timeout(Duration::from_secs(12), fut).await {
+                Ok(Ok(relay)) => {
+                    if links.len() > 1 {
+                        let mut sel = self.selection.write().unwrap();
+                        if sel.auto {
+                            sel.active_index = idx;
+                        }
+                    }
+                    return Ok((relay, tag));
+                }
+                Ok(Err(e)) => {
+                    last_err = format!("{}: {}", tag, e);
+                }
+                Err(_) => {
+                    last_err = format!("{}: UDP connect timed out", tag);
+                }
+            }
+        }
+        Err(format!(
+            "all configured servers failed UDP relay — refusing direct fallback ({})",
+            last_err
+        ))
+    }
 }
 
 pub fn parse_tag_index(tag: &str) -> Option<usize> {
@@ -517,7 +598,7 @@ pub async fn probe_link(
     match tokio::time::timeout(timeout, work).await {
         Ok(Ok(())) => {
             let us = started.elapsed().as_micros() as u64;
-            let ms = ((us + 999) / 1000).max(1) as i32;
+            let ms = us.div_ceil(1000).max(1) as i32;
             ProbeResult {
                 ok: true,
                 delay_ms: ms,

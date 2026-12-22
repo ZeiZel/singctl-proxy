@@ -1,6 +1,6 @@
 pub const MAN_PAGE: &str = include_str!("../compat/singctl.1");
 
-pub const HELP_TEXT: &str = r#"singctl — Proxy / VPN client on an embedded sing-box core
+pub const HELP_TEXT: &str = r#"singctl — Proxy / VPN client with a native Rust engine and desktop GUI
 
 Usage:
   sudo singctl [flags]

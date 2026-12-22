@@ -643,6 +643,7 @@ fn fail_closed_detector_and_preference_file() {
 fn startup_manager_macos_mocked_lifecycle() {
     let tmp = support::TempDir::new("startup-mac");
     let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let config = home.join(".config/singctl");
     let bin = tmp.join("app/singctl");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -713,6 +714,7 @@ fn startup_manager_macos_mocked_lifecycle() {
 fn startup_manager_linux_mocked_lifecycle() {
     let tmp = support::TempDir::new("startup-linux");
     let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
     let config = home.join(".config/singctl");
     let bin = tmp.join("bin/singctl");
     std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
@@ -841,4 +843,123 @@ fn platform_shutdown_restore_cleans_proxy_dns_and_extension_targets() {
     assert!(ext.targets.lock().unwrap().is_empty());
     let status = platform.handle("SYSPROXY-STATUS", "").unwrap();
     assert!(status.contains("\"mode\":\"off\""));
+}
+
+#[test]
+fn startup_packaging_verification_rejects_unsafe_or_malformed_units() {
+    use singctl_platform::startup::{verify_linux_unit_content, verify_mac_launch_agent_content};
+    let tmp = support::TempDir::new("startup-verify");
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bin = home.join("my apps/singctl");
+    let config = home.join(".config/singctl");
+    std::fs::create_dir_all(&config).unwrap();
+
+    let mac = mac_launch_agent_content(&bin, &config).unwrap();
+    verify_mac_launch_agent_content(&mac, &bin, &config).unwrap();
+    let bad_vpn = mac.replace("<string>--daemon</string>", "<string>--vpn</string>");
+    assert!(verify_mac_launch_agent_content(&bad_vpn, &bin, &config).is_err());
+    let bad_keep = mac.replace(
+        "<key>KeepAlive</key>\n<true/>",
+        "<key>KeepAlive</key>\n<false/>",
+    );
+    assert_ne!(bad_keep, mac);
+    assert!(verify_mac_launch_agent_content(&bad_keep, &bin, &config).is_err());
+    let bad_cfg = mac.replace(&config.to_string_lossy().to_string(), "/tmp/other-config");
+    assert!(verify_mac_launch_agent_content(&bad_cfg, &bin, &config).is_err());
+    let missing_marker = mac.replace(MAC_PLIST_MARKER, "<!-- foreign -->");
+    assert!(verify_mac_launch_agent_content(&missing_marker, &bin, &config).is_err());
+    assert!(verify_mac_launch_agent_content("not a plist", &bin, &config).is_err());
+
+    let unit = linux_systemd_unit_content(&bin, &config).unwrap();
+    verify_linux_unit_content(&unit, &bin, &config).unwrap();
+    let bad_vpn = unit.replace(" --daemon", " --vpn");
+    assert!(verify_linux_unit_content(&bad_vpn, &bin, &config).is_err());
+    let duplicate = unit.replace("[Install]", "ExecStart=/bin/sh\n[Install]");
+    assert_ne!(duplicate, unit);
+    assert!(verify_linux_unit_content(&duplicate, &bin, &config).is_err());
+    let wrong_daemon = unit.replace(" --daemon", " gui");
+    assert!(verify_linux_unit_content(&wrong_daemon, &bin, &config).is_err());
+    let missing_marker = unit.replace(LINUX_UNIT_MARKER, "# foreign");
+    assert!(verify_linux_unit_content(&missing_marker, &bin, &config).is_err());
+    let wrong_env = unit.replace(
+        &format!("SINGCTL_CONFIG_DIR={}", {
+            if config.to_string_lossy().contains(' ') {
+                format!("\"{}\"", config.display())
+            } else {
+                config.to_string_lossy().into_owned()
+            }
+        }),
+        "SINGCTL_CONFIG_DIR=/tmp/other",
+    );
+    assert!(verify_linux_unit_content(&wrong_env, &bin, &config).is_err());
+    // Paths with spaces round-trip through systemd quoting and verification.
+    assert!(
+        unit.contains("\"") || unit.contains("ExecStart=/"),
+        "{unit}"
+    );
+}
+
+#[test]
+fn startup_manager_verify_and_symlinked_home_parent_refusal() {
+    let tmp = support::TempDir::new("startup-safe");
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let config = home.join(".config/singctl");
+    let bin = tmp.join("bin/singctl");
+    std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+    std::fs::write(&bin, b"bin").unwrap();
+    let runner = Arc::new(MockRunner::new());
+    let linux = StartupManager::new(runner.clone(), TargetOs::Linux, &home, &config, 1000);
+    runner.push_ok("");
+    runner.push_ok("");
+    runner.push_ok("enabled\n");
+    linux.enable(&bin).unwrap();
+    linux.verify(&bin).unwrap();
+    let unit_path = linux.unit_path();
+    let original = std::fs::read_to_string(&unit_path).unwrap();
+    // Editing installed managed unit so ExecStart changes is detected.
+    std::fs::write(&unit_path, original.replace(" --daemon", " gui")).unwrap();
+    assert!(linux.verify(&bin).unwrap_err().contains("ExecStart"));
+    std::fs::write(&unit_path, &original).unwrap();
+
+    // Symlinked parent directory under home refused before creating unit.
+    let outside = tmp.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let home2 = tmp.join("home2");
+    std::fs::create_dir_all(&home2).unwrap();
+    std::os::unix::fs::symlink(&outside, home2.join(".config")).unwrap();
+    let cfg2 = home2.join(".config/singctl");
+    let mgr = StartupManager::new(
+        Arc::new(MockRunner::new()),
+        TargetOs::Linux,
+        &home2,
+        &cfg2,
+        1000,
+    );
+    let err = mgr.enable(&bin).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(outside.read_dir().unwrap().next().is_none());
+
+    // Symlinked final unit file is rejected for overwrite/removal.
+    let target = tmp.join("foreign-unit");
+    std::fs::write(&target, "# singctl user unit (managed); do not edit\n").unwrap();
+    let home3 = tmp.join("home3");
+    let cfg3 = home3.join(".config/singctl");
+    std::fs::create_dir_all(home3.join(".config/systemd/user")).unwrap();
+    std::os::unix::fs::symlink(
+        &target,
+        home3.join(".config/systemd/user/com.singctl.proxy.service"),
+    )
+    .unwrap();
+    let mgr3 = StartupManager::new(
+        Arc::new(MockRunner::new()),
+        TargetOs::Linux,
+        &home3,
+        &cfg3,
+        1000,
+    );
+    let err = mgr3.enable(&bin).unwrap_err();
+    assert!(err.contains("symlink"), "{err}");
+    assert!(target.exists());
 }

@@ -10,6 +10,10 @@ publish = false
 name = "singctl_platform"
 path = "src/lib.rs"
 
+[[bin]]
+name = "singctl-netext"
+path = "src/bin/singctl-netext.rs"
+
 [dependencies]
 base64 = "0.22"
 libc = "0.2"
@@ -18,6 +22,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-network-extension = "0.3"
+objc2-system-extensions = "0.3"
+block2 = "0.6"
+dispatch2 = "0.3"
 
 [profile.release]
 opt-level = 2

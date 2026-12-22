@@ -1,15 +1,16 @@
 use crate::files::{
-    FILE_MODE, MAX_STATE_BYTES, PUBLIC_FILE_MODE, atomic_write, ensure_private_dir, read_limited,
-    remove_if_exists, safe_component,
+    FILE_MODE, MAX_STATE_BYTES, PUBLIC_FILE_MODE, atomic_write, ensure_private_dir, euid,
+    read_limited, reject_symlink_ancestors, remove_if_exists, require_owner_uid, safe_component,
 };
+use crate::neetext::{EXTENSION_BUNDLE_NAME, netext_info_plist, verify_system_extension_bundle};
 use crate::netstate::TargetOs;
-use crate::startup::{LINUX_UNIT_MARKER, linux_systemd_unit_content};
+use crate::startup::{LINUX_UNIT_MARKER, linux_systemd_unit_content, verify_linux_unit_content};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
@@ -128,6 +129,8 @@ pub fn mac_info_plist(version: &str) -> Result<String, String> {
         <key>SINGCTL_GUI_LAUNCH</key>\n\
         <string>1</string>\n\
     </dict>\n\
+    <key>NSSystemExtensionUsageDescription</key>\n\
+    <string>Singctl uses the system extension to route network traffic of applications you select through your configured proxy.</string>\n\
 </dict>\n\
 </plist>\n",
         v = xml_escape(version)
@@ -171,6 +174,19 @@ pub struct InstalledUnit {
     pub sha256: Option<String>,
     #[serde(default)]
     pub link_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExtensionSource {
+    Executable {
+        path: PathBuf,
+        team_id: Option<String>,
+    },
+    Bundle {
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,29 +291,280 @@ fn validate_root(root: &Path) -> Result<PathBuf, String> {
             root.display()
         ));
     }
-    if let Ok(meta) = fs::symlink_metadata(root) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "installer: refusing symlinked target root {}",
-                root.display()
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(format!(
-                "installer: target root {} is not a directory",
-                root.display()
-            ));
-        }
-    } else {
-        fs::create_dir_all(root)
-            .map_err(|e| format!("installer: create target root {}: {e}", root.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(root)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "installer: refusing symlinked target root {}",
+            root.display()
+        ));
     }
+    reject_symlink_ancestors(root)?;
+    let meta = fs::symlink_metadata(root).map_err(|e| {
+        format!(
+            "installer: target root {} must already exist and be owned by the installing user: {e}",
+            root.display()
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "installer: target root {} is not a regular directory",
+            root.display()
+        ));
+    }
+    require_owner_uid(root, euid())?;
     let canon = fs::canonicalize(root)
         .map_err(|e| format!("installer: canonicalize root {}: {e}", root.display()))?;
+    reject_symlink_ancestors(&canon)?;
+    require_owner_uid(&canon, euid())?;
     Ok(canon)
 }
 
+fn validate_config_dir(config_dir: &Path) -> Result<PathBuf, String> {
+    if !config_dir.is_absolute() {
+        return Err(format!(
+            "installer: config directory must be absolute (got {})",
+            config_dir.display()
+        ));
+    }
+    reject_symlink_ancestors(config_dir)?;
+    if let Ok(meta) = fs::symlink_metadata(config_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "installer: config directory {} is not a regular directory",
+                config_dir.display()
+            ));
+        }
+        require_owner_uid(config_dir, euid())?;
+    } else {
+        if let Some(parent) = config_dir.parent() {
+            reject_symlink_ancestors(parent)?;
+        }
+        fs::create_dir_all(config_dir)
+            .map_err(|e| format!("installer: create config dir {}: {e}", config_dir.display()))?;
+        require_owner_uid(config_dir, euid())?;
+        fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("installer: chmod config dir {}: {e}", config_dir.display()))?;
+    }
+    Ok(config_dir.to_path_buf())
+}
+
+fn verify_tree_owner(root: &Path, uid: u32) -> Result<(), String> {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("installer: stat {}: {e}", root.display()))?;
+    if meta.uid() != uid {
+        return Err(format!(
+            "installer: refusing {} owned by uid {} (expected uid {})",
+            root.display(),
+            meta.uid(),
+            uid
+        ));
+    }
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "installer: refusing symlink {} in managed tree",
+            root.display()
+        ));
+    }
+    if meta.is_dir() {
+        for entry in
+            fs::read_dir(root).map_err(|e| format!("installer: read {}: {e}", root.display()))?
+        {
+            let entry = entry.map_err(|e| format!("installer: read {}: {e}", root.display()))?;
+            verify_tree_owner(&entry.path(), uid)?;
+        }
+    } else if !meta.is_file() {
+        return Err(format!(
+            "installer: unsupported special file {} in managed tree",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+fn copy_bundle_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(src)
+        .map_err(|e| format!("installer: stat extension source {}: {e}", src.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "installer: refusing symlink in extension bundle {}",
+            src.display()
+        ));
+    }
+    if meta.uid() != euid() {
+        return Err(format!(
+            "installer: extension bundle {} owned by uid {} (expected {})",
+            src.display(),
+            meta.uid(),
+            euid()
+        ));
+    }
+    if meta.is_dir() {
+        fs::create_dir(dst).map_err(|e| format!("installer: create {}: {e}", dst.display()))?;
+        fs::set_permissions(dst, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("installer: chmod {}: {e}", dst.display()))?;
+        let mut entries: Vec<_> = fs::read_dir(src)
+            .map_err(|e| format!("installer: read {}: {e}", src.display()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("installer: read {}: {e}", src.display()))?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let child_src = src.join(&name);
+            let child_dst = dst.join(&name);
+            copy_bundle_tree(&child_src, &child_dst)?;
+        }
+    } else if meta.is_file() {
+        let data = fs::read(src).map_err(|e| format!("installer: read {}: {e}", src.display()))?;
+        fs::write(dst, data).map_err(|e| format!("installer: write {}: {e}", dst.display()))?;
+        let mode = meta.permissions().mode() & 0o777;
+        fs::set_permissions(dst, fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("installer: chmod {}: {e}", dst.display()))?;
+    } else {
+        return Err(format!(
+            "installer: unsupported special file in extension bundle {}",
+            src.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_linux_desktop_content(content: &str, expected_bin: &Path) -> Result<(), String> {
+    if !content.contains(DESKTOP_MARKER) {
+        return Err("installer: desktop entry missing managed marker".to_string());
+    }
+    let mut exec = None;
+    let mut terminal = None;
+    let mut entry_type = None;
+    for line in content.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "Exec" => exec = Some(v.trim().to_string()),
+                "Terminal" => terminal = Some(v.trim().to_string()),
+                "Type" => entry_type = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    let expected = format!("{} gui", desktop_quote(&expected_bin.to_string_lossy()));
+    if exec.as_deref() != Some(expected.as_str()) {
+        return Err(format!(
+            "installer: desktop Exec {:?} does not match {expected:?}",
+            exec
+        ));
+    }
+    if terminal.as_deref() != Some("false") {
+        return Err("installer: desktop entry Terminal must be false".to_string());
+    }
+    if entry_type.as_deref() != Some("Application") {
+        return Err("installer: desktop entry Type must be Application".to_string());
+    }
+    Ok(())
+}
+
+pub fn verify_mac_app_bundle(
+    app: &Path,
+    version: &str,
+    expected_exe_sha: &str,
+    extension_sha: Option<&str>,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(app)
+        .map_err(|e| format!("installer: stat app {}: {e}", app.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "installer: app bundle {} is not a regular directory",
+            app.display()
+        ));
+    }
+    let info_path = app.join("Contents").join("Info.plist");
+    let pmeta = fs::symlink_metadata(&info_path)
+        .map_err(|e| format!("installer: stat {}: {e}", info_path.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_file() {
+        return Err(format!(
+            "installer: {} is not a regular file",
+            info_path.display()
+        ));
+    }
+    let value = plist::Value::from_file(&info_path)
+        .map_err(|e| format!("installer: parse {}: {e}", info_path.display()))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| "installer: Info.plist root is not a dictionary".to_string())?;
+    let get = |k: &str| -> Option<String> {
+        dict.get(k)
+            .and_then(|v| v.as_string())
+            .map(|s| s.to_string())
+    };
+    if get("CFBundleIdentifier").as_deref() != Some(APP_BUNDLE_ID) {
+        return Err("installer: app bundle identifier mismatch".to_string());
+    }
+    if dict.get(APP_MANAGED_KEY).and_then(|v| v.as_boolean()) != Some(true) {
+        return Err("installer: app bundle is not marked singctl-managed".to_string());
+    }
+    if get("CFBundleExecutable").as_deref() != Some("singctl") {
+        return Err("installer: app bundle executable name mismatch".to_string());
+    }
+    if get("CFBundleShortVersionString").as_deref() != Some(version)
+        || get("CFBundleVersion").as_deref() != Some(version)
+    {
+        return Err("installer: app bundle version mismatch".to_string());
+    }
+    if get("NSSystemExtensionUsageDescription")
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err(
+            "installer: app Info.plist missing NSSystemExtensionUsageDescription".to_string(),
+        );
+    }
+    let exe = app.join("Contents").join("MacOS").join("singctl");
+    let emeta = fs::symlink_metadata(&exe)
+        .map_err(|e| format!("installer: stat {}: {e}", exe.display()))?;
+    if emeta.file_type().is_symlink() || !emeta.is_file() {
+        return Err(format!(
+            "installer: {} is not a regular file",
+            exe.display()
+        ));
+    }
+    if emeta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("installer: {} is not executable", exe.display()));
+    }
+    let got = hash_file(&exe)?;
+    if got != expected_exe_sha {
+        return Err(format!(
+            "installer: installed executable checksum mismatch at {}",
+            exe.display()
+        ));
+    }
+    let ext_dir = app
+        .join("Contents")
+        .join("Library")
+        .join("SystemExtensions")
+        .join(EXTENSION_BUNDLE_NAME);
+    match extension_sha {
+        Some(expected) => {
+            let info = verify_system_extension_bundle(&ext_dir)?;
+            if info.digest != expected {
+                return Err(format!(
+                    "installer: system extension bundle checksum mismatch at {}",
+                    ext_dir.display()
+                ));
+            }
+        }
+        None => {
+            if fs::symlink_metadata(&ext_dir).is_ok() {
+                return Err(format!(
+                    "installer: unexpected system extension bundle {} not recorded in install state",
+                    ext_dir.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn ensure_safe_parent(root: &Path, parent: &Path) -> Result<(), String> {
+    reject_symlink_ancestors(root)?;
     let rel = parent
         .strip_prefix(root)
         .map_err(|_| format!("installer: path {} escapes root", parent.display()))?;
@@ -321,10 +588,41 @@ fn ensure_safe_parent(root: &Path, parent: &Path) -> Result<(), String> {
                         cur.display()
                     ));
                 }
+                if meta.uid() != euid() {
+                    return Err(format!(
+                        "installer: refusing directory {} owned by uid {} (expected {})",
+                        cur.display(),
+                        meta.uid(),
+                        euid()
+                    ));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir_all(&cur)
-                    .map_err(|e| format!("installer: create directory {}: {e}", cur.display()))?;
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "installer: create directory {}: {e}",
+                            cur.display()
+                        ));
+                    }
+                }
+                let meta = fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("installer: stat {}: {e}", cur.display()))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "installer: {} is not a regular directory",
+                        cur.display()
+                    ));
+                }
+                if meta.uid() != euid() {
+                    return Err(format!(
+                        "installer: created directory {} owned by wrong uid {}",
+                        cur.display(),
+                        meta.uid()
+                    ));
+                }
             }
             Err(e) => return Err(format!("installer: stat {}: {e}", cur.display())),
         }
@@ -335,6 +633,8 @@ fn ensure_safe_parent(root: &Path, parent: &Path) -> Result<(), String> {
 fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    reject_symlink_ancestors(parent)?;
+    require_owner_uid(parent, euid())?;
     for _ in 0..64 {
         let p = parent.join(format!(
             "{}{}.{}",
@@ -346,6 +646,7 @@ fn unique_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
             Ok(()) => {
                 fs::set_permissions(&p, fs::Permissions::from_mode(0o700))
                     .map_err(|e| format!("installer: chmod {}: {e}", p.display()))?;
+                require_owner_uid(&p, euid())?;
                 return Ok(p);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -367,6 +668,8 @@ struct JournalUnit {
     existed: bool,
     new_sha256: Option<String>,
     new_link_target: Option<String>,
+    #[serde(default)]
+    extension_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -379,12 +682,174 @@ struct InstallJournal {
     units: Vec<JournalUnit>,
 }
 
+fn verify_state_unit(
+    root: &Path,
+    u: &InstalledUnit,
+    require_present: bool,
+) -> Result<bool, String> {
+    let rel = safe_component(&u.rel)?;
+    let target = root.join(&rel);
+    if let Some(parent) = target.parent() {
+        reject_symlink_ancestors(parent)?;
+    }
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if require_present {
+                return Err(format!(
+                    "installer: uninstall refused: installed unit {} is missing",
+                    target.display()
+                ));
+            }
+            return Ok(false);
+        }
+        Err(e) => return Err(format!("installer: stat {}: {e}", target.display())),
+    };
+    if meta.uid() != euid() {
+        return Err(format!(
+            "installer: refusing {} owned by uid {} (expected {})",
+            target.display(),
+            meta.uid(),
+            euid()
+        ));
+    }
+    match u.kind {
+        UnitKind::AppDir => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "installer: uninstall refused: {} is not a managed app directory",
+                    target.display()
+                ));
+            }
+            let plist = target.join("Contents").join("Info.plist");
+            let plist_text = fs::read_to_string(&plist).map_err(|e| {
+                format!(
+                    "installer: uninstall refused: cannot read {}: {e}",
+                    plist.display()
+                )
+            })?;
+            if !plist_text.contains(APP_MANAGED_KEY) || !plist_text.contains(APP_BUNDLE_ID) {
+                return Err(format!(
+                    "installer: uninstall refused: {} is not a singctl-managed bundle",
+                    target.display()
+                ));
+            }
+            let exe = target.join("Contents").join("MacOS").join("singctl");
+            if let Some(expected) = &u.sha256 {
+                let got = hash_file(&exe)?;
+                if got != *expected {
+                    return Err(format!(
+                        "installer: uninstall refused: {} was modified since install",
+                        exe.display()
+                    ));
+                }
+            } else {
+                return Err("installer: app state is missing executable checksum".to_string());
+            }
+            let ext_dir = target
+                .join("Contents")
+                .join("Library")
+                .join("SystemExtensions")
+                .join(EXTENSION_BUNDLE_NAME);
+            match &u.extension_sha256 {
+                Some(expected) => {
+                    let info = verify_system_extension_bundle(&ext_dir).map_err(|e| {
+                        format!(
+                            "installer: uninstall refused: system extension bundle {} is not valid: {e}",
+                            ext_dir.display()
+                        )
+                    })?;
+                    if info.digest != *expected {
+                        return Err(format!(
+                            "installer: uninstall refused: system extension bundle {} was modified since install",
+                            ext_dir.display()
+                        ));
+                    }
+                }
+                None => {
+                    if fs::symlink_metadata(&ext_dir).is_ok() {
+                        return Err(format!(
+                            "installer: uninstall refused: unexpected system extension bundle {} not owned by install state",
+                            ext_dir.display()
+                        ));
+                    }
+                }
+            }
+        }
+        UnitKind::File => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "installer: uninstall refused: {} is not a regular installed file",
+                    target.display()
+                ));
+            }
+            if u.rel.ends_with(".desktop") {
+                let text = fs::read_to_string(&target).map_err(|e| {
+                    format!(
+                        "installer: uninstall refused: read {}: {e}",
+                        target.display()
+                    )
+                })?;
+                if !text.contains(DESKTOP_MARKER) {
+                    return Err(format!(
+                        "installer: uninstall refused: {} is not singctl-managed",
+                        target.display()
+                    ));
+                }
+            }
+            if u.rel.ends_with(".service") {
+                let text = fs::read_to_string(&target).map_err(|e| {
+                    format!(
+                        "installer: uninstall refused: read {}: {e}",
+                        target.display()
+                    )
+                })?;
+                if !text.contains(LINUX_UNIT_MARKER) {
+                    return Err(format!(
+                        "installer: uninstall refused: {} is not singctl-managed",
+                        target.display()
+                    ));
+                }
+            }
+            let expected = u
+                .sha256
+                .as_ref()
+                .ok_or_else(|| "installer: file state is missing checksum".to_string())?;
+            let got = hash_file(&target)?;
+            if got != *expected {
+                return Err(format!(
+                    "installer: uninstall refused: {} was modified since install",
+                    target.display()
+                ));
+            }
+        }
+        UnitKind::Symlink => {
+            if !meta.file_type().is_symlink() {
+                return Err(format!(
+                    "installer: uninstall refused: {} is not a symlink",
+                    target.display()
+                ));
+            }
+            let link = fs::read_link(&target)
+                .map_err(|e| format!("installer: readlink {}: {e}", target.display()))?;
+            if Some(link.to_string_lossy().into_owned()) != u.link_target {
+                return Err(format!(
+                    "installer: uninstall refused: CLI symlink {} points to another target",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub struct Installer {
     root: PathBuf,
     config_dir: PathBuf,
     source_bin: PathBuf,
     os: TargetOs,
     version: String,
+    extension: Option<ExtensionSource>,
 }
 
 impl Installer {
@@ -401,7 +866,76 @@ impl Installer {
             source_bin: source_bin.into(),
             os,
             version: version.into(),
+            extension: None,
         }
+    }
+
+    /// Optionally stage a native Rust Network Extension executable as
+    /// `com.singctl.proxy.netext.systemextension` inside the macOS `.app`.
+    /// The executable is not signed by this installer; release tooling must
+    /// sign with the Network Extension entitlement and the supplied team ID.
+    pub fn with_system_extension_executable(
+        mut self,
+        path: impl Into<PathBuf>,
+        team_id: Option<String>,
+    ) -> Self {
+        self.extension = Some(ExtensionSource::Executable {
+            path: path.into(),
+            team_id,
+        });
+        self
+    }
+
+    /// Optionally embed an already prepared/signed `.systemextension` bundle
+    /// directory (must be named com.singctl.proxy.netext.systemextension).
+    pub fn with_system_extension_bundle(mut self, path: impl Into<PathBuf>) -> Self {
+        self.extension = Some(ExtensionSource::Bundle { path: path.into() });
+        self
+    }
+
+    fn validate_extension_config(&self) -> Result<(), String> {
+        let Some(ext) = &self.extension else {
+            return Ok(());
+        };
+        if self.os != TargetOs::MacOs {
+            return Err(
+                "installer: System Extension bundle is supported only for macOS .app installs"
+                    .to_string(),
+            );
+        }
+        match ext {
+            ExtensionSource::Executable { path, team_id } => {
+                reject_symlink_ancestors(path)?;
+                let meta = fs::symlink_metadata(path).map_err(|e| {
+                    format!("installer: extension executable {}: {e}", path.display())
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!(
+                        "installer: extension executable {} is not a regular file",
+                        path.display()
+                    ));
+                }
+                require_owner_uid(path, euid())?;
+                if meta.len() == 0 || meta.len() > 512 * 1024 * 1024 {
+                    return Err("installer: extension executable size is invalid".to_string());
+                }
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return Err(format!(
+                        "installer: extension executable {} is not executable",
+                        path.display()
+                    ));
+                }
+                let _ = team_id;
+                netext_info_plist(&self.version, team_id.as_deref())?;
+            }
+            ExtensionSource::Bundle { path } => {
+                reject_symlink_ancestors(path)?;
+                require_owner_uid(path, euid())?;
+                verify_system_extension_bundle(path)?;
+                verify_tree_owner(path, euid())?;
+            }
+        }
+        Ok(())
     }
 
     fn state_path(&self) -> PathBuf {
@@ -414,6 +948,15 @@ impl Installer {
 
     fn validate_source(&self) -> Result<Vec<u8>, String> {
         validate_version(&self.version)?;
+        if let Ok(meta) = fs::symlink_metadata(&self.source_bin)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "installer: refusing symlinked source binary {}",
+                self.source_bin.display()
+            ));
+        }
+        reject_symlink_ancestors(&self.source_bin)?;
         let meta = fs::symlink_metadata(&self.source_bin).map_err(|e| {
             format!(
                 "installer: source binary {}: {e}",
@@ -444,6 +987,7 @@ impl Installer {
                 self.source_bin.display()
             ));
         }
+        require_owner_uid(&self.source_bin, euid())?;
         fs::read(&self.source_bin).map_err(|e| {
             format!(
                 "installer: read source binary {}: {e}",
@@ -467,12 +1011,14 @@ impl Installer {
                         kind: UnitKind::AppDir,
                         sha256: Some(source_sha.to_string()),
                         link_target: None,
+                        extension_sha256: None,
                     },
                     InstalledUnit {
                         rel: ".local/bin/singctl".to_string(),
                         kind: UnitKind::Symlink,
                         sha256: None,
                         link_target: Some(link_target.to_string_lossy().into_owned()),
+                        extension_sha256: None,
                     },
                 ])
             }
@@ -482,18 +1028,21 @@ impl Installer {
                     kind: UnitKind::File,
                     sha256: Some(source_sha.to_string()),
                     link_target: None,
+                    extension_sha256: None,
                 },
                 InstalledUnit {
                     rel: ".local/share/applications/singctl.desktop".to_string(),
                     kind: UnitKind::File,
                     sha256: None,
                     link_target: None,
+                    extension_sha256: None,
                 },
                 InstalledUnit {
                     rel: ".config/systemd/user/com.singctl.proxy.service".to_string(),
                     kind: UnitKind::File,
                     sha256: None,
                     link_target: None,
+                    extension_sha256: None,
                 },
             ]),
         }
@@ -507,6 +1056,8 @@ impl Installer {
         source_sha: &str,
     ) -> Result<Vec<InstalledUnit>, String> {
         let mut units = self.planned_units(root, source_sha)?;
+        self.validate_extension_config()?;
+        let mut extension_digest: Option<String> = None;
         match self.os {
             TargetOs::MacOs => {
                 let app = stage.join("Applications").join("Singctl.app");
@@ -531,6 +1082,11 @@ impl Installer {
                 let pkginfo = app.join("Contents").join("PkgInfo");
                 fs::write(&pkginfo, b"APPL????")
                     .map_err(|e| format!("installer: stage PkgInfo: {e}"))?;
+                fs::set_permissions(&pkginfo, fs::Permissions::from_mode(PUBLIC_FILE_MODE))
+                    .map_err(|e| format!("installer: chmod PkgInfo: {e}"))?;
+                if let Some(ext) = &self.extension {
+                    extension_digest = Some(self.stage_extension(&app, ext)?);
+                }
             }
             TargetOs::Linux => {
                 let bin_final = root.join(".local/bin/singctl");
@@ -544,11 +1100,13 @@ impl Installer {
                     .map_err(|e| format!("installer: chmod staged binary: {e}"))?;
                 let desktop = linux_desktop_entry(&bin_final)?;
                 let desktop_path = stage.join("singctl.desktop");
-                fs::write(&desktop_path, desktop)
+                fs::write(&desktop_path, &desktop)
                     .map_err(|e| format!("installer: stage desktop entry: {e}"))?;
                 fs::set_permissions(&desktop_path, fs::Permissions::from_mode(PUBLIC_FILE_MODE))
                     .map_err(|e| format!("installer: chmod desktop entry: {e}"))?;
                 let unit = linux_systemd_unit_content(&bin_final, &self.config_dir)?;
+                verify_linux_unit_content(&unit, &bin_final, &self.config_dir)?;
+                verify_linux_desktop_content(&desktop, &bin_final)?;
                 let unit_path = stage.join("com.singctl.proxy.service");
                 fs::write(&unit_path, unit)
                     .map_err(|e| format!("installer: stage systemd unit: {e}"))?;
@@ -584,11 +1142,61 @@ impl Installer {
                 _ => {}
             }
         }
+        if let Some(digest) = extension_digest {
+            for u in &mut units {
+                if u.kind == UnitKind::AppDir {
+                    u.extension_sha256 = Some(digest.clone());
+                }
+            }
+        }
         Ok(units)
+    }
+
+    fn stage_extension(&self, app: &Path, ext: &ExtensionSource) -> Result<String, String> {
+        let ext_root = app
+            .join("Contents")
+            .join("Library")
+            .join("SystemExtensions")
+            .join(EXTENSION_BUNDLE_NAME);
+        if let Some(parent) = ext_root.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("installer: create SystemExtensions dir: {e}"))?;
+        }
+        match ext {
+            ExtensionSource::Bundle { path } => {
+                copy_bundle_tree(path, &ext_root)?;
+                let info = verify_system_extension_bundle(&ext_root)?;
+                Ok(info.digest)
+            }
+            ExtensionSource::Executable { path, team_id } => {
+                let data = fs::read(path)
+                    .map_err(|e| format!("installer: read extension executable: {e}"))?;
+                let contents = ext_root.join("Contents");
+                let macos = contents.join("MacOS");
+                fs::create_dir_all(&macos)
+                    .map_err(|e| format!("installer: create extension dir: {e}"))?;
+                let exe = macos.join("singctl-netext");
+                fs::write(&exe, &data)
+                    .map_err(|e| format!("installer: stage extension executable: {e}"))?;
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("installer: chmod extension executable: {e}"))?;
+                let plist = contents.join("Info.plist");
+                fs::write(
+                    &plist,
+                    netext_info_plist(&self.version, team_id.as_deref())?,
+                )
+                .map_err(|e| format!("installer: stage extension Info.plist: {e}"))?;
+                fs::set_permissions(&plist, fs::Permissions::from_mode(PUBLIC_FILE_MODE))
+                    .map_err(|e| format!("installer: chmod extension Info.plist: {e}"))?;
+                let info = verify_system_extension_bundle(&ext_root)?;
+                Ok(info.digest)
+            }
+        }
     }
 
     pub fn plan(&self) -> Result<(String, Vec<InstalledUnit>), String> {
         let source = self.validate_source()?;
+        self.validate_extension_config()?;
         let root = validate_root(&self.root)?;
         let sha = sha256_hex(&source);
         let units = self.planned_units(&root, &sha)?;
@@ -604,22 +1212,38 @@ impl Installer {
     /// units but keeps the backup and journal until commit(); dropping without
     /// commit rolls back. Used by the updater to fill the rollback window.
     pub fn begin(&self) -> Result<InstallTransaction, String> {
-        let lock = InstallLock::acquire(&self.config_dir)?;
+        let config_dir = validate_config_dir(&self.config_dir)?;
+        let lock = InstallLock::acquire(&config_dir)?;
+        validate_config_dir(&config_dir)?;
+        if self.journal_path().exists() {
+            return Err(format!(
+                "installer: pending install journal {} exists; run recover_pending before installing",
+                self.journal_path().display()
+            ));
+        }
         let source = self.validate_source()?;
+        self.validate_extension_config()?;
         let source_sha = sha256_hex(&source);
         let root = validate_root(&self.root)?;
-        validate_root(&self.root)?;
         let units = self.planned_units(&root, &source_sha)?;
 
-        // Preflight all target paths before touching anything: no symlinked
-        // ancestors and no unknown directory where a file unit is expected.
+        // Refuse symlinked/wrong-owner paths and unmanaged/modified existing
+        // targets before creating staging dirs or touching any file.
         for u in &units {
             let rel = safe_component(&u.rel)?;
             let target = root.join(&rel);
             if let Some(parent) = target.parent() {
-                ensure_safe_parent(&root, parent)?;
+                reject_symlink_ancestors(parent)?;
             }
             if let Ok(meta) = fs::symlink_metadata(&target) {
+                if meta.uid() != euid() {
+                    return Err(format!(
+                        "installer: refusing {} owned by uid {} (expected {})",
+                        target.display(),
+                        meta.uid(),
+                        euid()
+                    ));
+                }
                 match u.kind {
                     UnitKind::AppDir => {
                         if !meta.is_dir() && !meta.file_type().is_symlink() {
@@ -640,10 +1264,20 @@ impl Installer {
                 }
             }
         }
+        self.validate_existing_for_upgrade(&root, &units)?;
         let needed = (source.len() as u128)
             .saturating_mul(2)
-            .saturating_add(2 * 1024 * 1024);
+            .saturating_add(4 * 1024 * 1024);
         check_free_space(&root, needed)?;
+        for u in &units {
+            let rel = safe_component(&u.rel)?;
+            let target = root.join(&rel);
+            if let Some(parent) = target.parent() {
+                // Create/validate parent chain only after all ownership,
+                // unmanaged-target and free-space checks passed.
+                ensure_safe_parent(&root, parent)?;
+            }
+        }
 
         let stage = unique_dir(&root, ".singctl-stage-")?;
         let backup = match unique_dir(&root, ".singctl-backup-") {
@@ -655,7 +1289,6 @@ impl Installer {
         };
         let prepared = (|| -> Result<Vec<InstalledUnit>, String> {
             let units = self.build_stage(&root, &stage, &source, &source_sha)?;
-            // Verify staged binary content matches source hash before moving.
             let staged_bin = match self.os {
                 TargetOs::MacOs => stage
                     .join("Applications")
@@ -685,9 +1318,17 @@ impl Installer {
         let state_path = self.state_path();
         let previous_state = read_limited(&state_path, MAX_STATE_BYTES)?;
         let state_existed = previous_state.is_some();
+        if state_existed {
+            require_owner_uid(&state_path, euid())?;
+        }
         if let Some(prev) = previous_state.as_ref() {
             fs::write(backup.join("_install-state.json"), prev)
                 .map_err(|e| format!("installer: backup install state: {e}"))?;
+            fs::set_permissions(
+                backup.join("_install-state.json"),
+                fs::Permissions::from_mode(FILE_MODE),
+            )
+            .map_err(|e| format!("installer: chmod backup install state: {e}"))?;
         }
         let mut journal_units = Vec::new();
         for u in &units {
@@ -699,17 +1340,17 @@ impl Installer {
                 existed,
                 new_sha256: u.sha256.clone(),
                 new_link_target: u.link_target.clone(),
+                extension_sha256: u.extension_sha256.clone(),
             });
         }
         let journal = InstallJournal {
             root: root.to_string_lossy().into_owned(),
-            config_dir: self.config_dir.to_string_lossy().into_owned(),
+            config_dir: config_dir.to_string_lossy().into_owned(),
             backup_dir: backup.to_string_lossy().into_owned(),
             stage_dir: stage.to_string_lossy().into_owned(),
             state_existed,
             units: journal_units,
         };
-        ensure_private_dir(&self.config_dir)?;
         let journal_bytes = serde_json::to_vec_pretty(&journal)
             .map_err(|e| format!("installer: marshal install journal: {e}"))?;
         atomic_write(&self.journal_path(), &journal_bytes, FILE_MODE)?;
@@ -745,8 +1386,66 @@ impl Installer {
         Ok(tx)
     }
 
+    fn validate_existing_for_upgrade(
+        &self,
+        root: &Path,
+        units: &[InstalledUnit],
+    ) -> Result<(), String> {
+        let state_path = self.state_path();
+        let old_units: Vec<InstalledUnit> = match read_limited(&state_path, MAX_STATE_BYTES)? {
+            Some(bytes) => {
+                require_owner_uid(&state_path, euid())?;
+                let state: InstallState = serde_json::from_slice(&bytes).map_err(|e| {
+                    format!(
+                        "installer: corrupt installation state {}: {e}; refusing to overwrite",
+                        state_path.display()
+                    )
+                })?;
+                if state.root != root.to_string_lossy() {
+                    return Err(format!(
+                        "installer: installation state root {} does not match target root {}",
+                        state.root,
+                        root.display()
+                    ));
+                }
+                if state.os != self.os.as_str() {
+                    return Err(format!(
+                        "installer: installation state OS {} does not match {}",
+                        state.os,
+                        self.os.as_str()
+                    ));
+                }
+                for old in &state.units {
+                    verify_state_unit(root, old, false)?;
+                }
+                state.units
+            }
+            None => Vec::new(),
+        };
+        // Every planned target that already exists must belong to the verified
+        // previous install state; otherwise refuse to overwrite foreign/user
+        // edited content.
+        for u in units {
+            let target = root.join(safe_component(&u.rel)?);
+            if fs::symlink_metadata(&target).is_ok() && !old_units.iter().any(|o| o.rel == u.rel) {
+                return Err(format!(
+                    "installer: refusing to replace existing unmanaged path {}; move it aside first",
+                    target.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn uninstall(&self) -> Result<UninstallReport, String> {
-        let _lock = InstallLock::acquire(&self.config_dir)?;
+        let config_dir = validate_config_dir(&self.config_dir)?;
+        let _lock = InstallLock::acquire(&config_dir)?;
+        if self.journal_path().exists() {
+            return Err(format!(
+                "installer: pending install journal {} exists; run recover_pending before uninstalling",
+                self.journal_path().display()
+            ));
+        }
         let root = validate_root(&self.root)?;
         let state_path = self.state_path();
         let bytes = read_limited(&state_path, MAX_STATE_BYTES)?.ok_or_else(|| {
@@ -755,6 +1454,7 @@ impl Installer {
                 state_path.display()
             )
         })?;
+        require_owner_uid(&state_path, euid())?;
         let state: InstallState = serde_json::from_slice(&bytes).map_err(|e| {
             format!(
                 "installer: corrupt installation state {}: {e}; refusing to uninstall",
@@ -775,124 +1475,18 @@ impl Installer {
                 self.os.as_str()
             ));
         }
-        // Pre-validate every unit; refuse all if any target is foreign/changed.
+        // Pre-validate every unit; refuse all if any target is foreign,
+        // symlinked, wrong-owner, missing or modified (preserves user edits).
         for u in &state.units {
-            let rel = safe_component(&u.rel)?;
-            let target = root.join(&rel);
-            match u.kind {
-                UnitKind::AppDir => {
-                    let meta = fs::symlink_metadata(&target).map_err(|e| {
-                        format!(
-                            "installer: uninstall refused: installed app {} is missing ({e})",
-                            target.display()
-                        )
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(format!(
-                            "installer: uninstall refused: {} is no longer a managed app directory",
-                            target.display()
-                        ));
-                    }
-                    let plist = target.join("Contents").join("Info.plist");
-                    let plist_text = fs::read_to_string(&plist).map_err(|e| {
-                        format!(
-                            "installer: uninstall refused: cannot read {}: {e}",
-                            plist.display()
-                        )
-                    })?;
-                    if !plist_text.contains(APP_MANAGED_KEY) || !plist_text.contains(APP_BUNDLE_ID)
-                    {
-                        return Err(format!(
-                            "installer: uninstall refused: {} is not a singctl-managed bundle",
-                            target.display()
-                        ));
-                    }
-                    let exe = target.join("Contents").join("MacOS").join("singctl");
-                    let got = hash_file(&exe)?;
-                    if u.sha256.as_deref() != Some(got.as_str()) {
-                        return Err(format!(
-                            "installer: uninstall refused: {} was modified since install",
-                            exe.display()
-                        ));
-                    }
-                }
-                UnitKind::File => {
-                    let meta = fs::symlink_metadata(&target).map_err(|e| {
-                        format!(
-                            "installer: uninstall refused: installed file {} is missing ({e})",
-                            target.display()
-                        )
-                    })?;
-                    if meta.file_type().is_symlink() || !meta.is_file() {
-                        return Err(format!(
-                            "installer: uninstall refused: {} is not a regular installed file",
-                            target.display()
-                        ));
-                    }
-                    if u.rel.ends_with(".desktop") {
-                        let text = fs::read_to_string(&target).map_err(|e| {
-                            format!(
-                                "installer: uninstall refused: read {}: {e}",
-                                target.display()
-                            )
-                        })?;
-                        if !text.contains(DESKTOP_MARKER) {
-                            return Err(format!(
-                                "installer: uninstall refused: {} is not singctl-managed",
-                                target.display()
-                            ));
-                        }
-                    }
-                    if u.rel.ends_with(".service") {
-                        let text = fs::read_to_string(&target).map_err(|e| {
-                            format!(
-                                "installer: uninstall refused: read {}: {e}",
-                                target.display()
-                            )
-                        })?;
-                        if !text.contains(LINUX_UNIT_MARKER) {
-                            return Err(format!(
-                                "installer: uninstall refused: {} is not singctl-managed",
-                                target.display()
-                            ));
-                        }
-                    }
-                    let got = hash_file(&target)?;
-                    if u.sha256.as_deref() != Some(got.as_str()) {
-                        return Err(format!(
-                            "installer: uninstall refused: {} was modified since install",
-                            target.display()
-                        ));
-                    }
-                }
-                UnitKind::Symlink => {
-                    let meta = fs::symlink_metadata(&target).map_err(|e| {
-                        format!(
-                            "installer: uninstall refused: installed CLI link {} is missing ({e})",
-                            target.display()
-                        )
-                    })?;
-                    if !meta.file_type().is_symlink() {
-                        return Err(format!(
-                            "installer: uninstall refused: {} is not a symlink",
-                            target.display()
-                        ));
-                    }
-                    let link = fs::read_link(&target)
-                        .map_err(|e| format!("installer: readlink {}: {e}", target.display()))?;
-                    if Some(link.to_string_lossy().into_owned()) != u.link_target {
-                        return Err(format!(
-                            "installer: uninstall refused: CLI symlink {} points to another target",
-                            target.display()
-                        ));
-                    }
-                }
-            }
+            verify_state_unit(&root, u, true)?;
         }
         let mut removed = Vec::new();
         for u in state.units.iter().rev() {
             let rel = safe_component(&u.rel)?;
             let target = root.join(&rel);
+            if let Some(parent) = target.parent() {
+                reject_symlink_ancestors(parent)?;
+            }
             match u.kind {
                 UnitKind::AppDir => fs::remove_dir_all(&target)
                     .map_err(|e| format!("installer: remove {}: {e}", target.display()))?,
@@ -901,6 +1495,7 @@ impl Installer {
             }
             removed.push(u.rel.clone());
         }
+        require_owner_uid(&state_path, euid())?;
         remove_if_exists(&state_path)?;
         Ok(UninstallReport {
             removed,
@@ -911,11 +1506,13 @@ impl Installer {
     /// Crash recovery for an interrupted transaction recorded in the config
     /// dir journal. Rolls back to the backup before any new install proceeds.
     pub fn recover_pending(&self) -> Result<Option<RecoveryReport>, String> {
-        let _lock = InstallLock::acquire(&self.config_dir)?;
+        let config_dir = validate_config_dir(&self.config_dir)?;
+        let _lock = InstallLock::acquire(&config_dir)?;
         let path = self.journal_path();
         let Some(bytes) = read_limited(&path, MAX_STATE_BYTES)? else {
             return Ok(None);
         };
+        require_owner_uid(&path, euid())?;
         let journal: InstallJournal = serde_json::from_slice(&bytes).map_err(|e| {
             format!(
                 "installer: corrupt install journal {}: {e}; inspect manually",
@@ -930,17 +1527,20 @@ impl Installer {
                 root.display()
             ));
         }
-        if journal.config_dir != self.config_dir.to_string_lossy() {
+        if journal.config_dir != config_dir.to_string_lossy() {
             return Err(format!(
                 "installer: install journal config dir {} does not match {}",
                 journal.config_dir,
-                self.config_dir.display()
+                config_dir.display()
             ));
         }
+        let backup = validate_journal_dir(&root, &journal.backup_dir, ".singctl-backup-")?;
+        let stage = validate_journal_dir(&root, &journal.stage_dir, ".singctl-stage-")?;
         let report = rollback_journal(&journal)?;
+        require_owner_uid(&path, euid())?;
         remove_if_exists(&path)?;
-        let backup = PathBuf::from(&journal.backup_dir);
         let _ = fs::remove_dir_all(&backup);
+        let _ = fs::remove_dir_all(&stage);
         Ok(Some(report))
     }
 }
@@ -1047,30 +1647,22 @@ impl InstallTransaction {
         match self.os {
             TargetOs::MacOs => {
                 let app = self.root.join("Applications/Singctl.app");
-                let exe = app.join("Contents/MacOS/singctl");
-                let got = hash_file(&exe)?;
-                if got != self.source_sha256 {
-                    return Err(format!(
-                        "installer: installed executable checksum mismatch at {}",
-                        exe.display()
-                    ));
-                }
-                let meta = fs::symlink_metadata(&exe)
-                    .map_err(|e| format!("installer: stat installed exe: {e}"))?;
-                if meta.permissions().mode() & 0o111 == 0 {
-                    return Err("installer: installed executable is not executable".to_string());
-                }
-                let plist = fs::read_to_string(app.join("Contents/Info.plist"))
-                    .map_err(|e| format!("installer: verify Info.plist: {e}"))?;
-                if !plist.contains(APP_BUNDLE_ID)
-                    || !plist.contains(APP_MANAGED_KEY)
-                    || !plist.contains(&self.version)
-                {
-                    return Err("installer: installed Info.plist failed verification".to_string());
-                }
+                let exe = app.join("Contents").join("MacOS").join("singctl");
+                let ext_sha = self
+                    .units
+                    .iter()
+                    .find(|u| u.kind == UnitKind::AppDir)
+                    .and_then(|u| u.extension_sha256.as_deref());
+                verify_mac_app_bundle(&app, &self.version, &self.source_sha256, ext_sha)?;
                 let link = self.root.join(".local/bin/singctl");
+                if let Some(parent) = link.parent() {
+                    reject_symlink_ancestors(parent)?;
+                }
                 let meta = fs::symlink_metadata(&link)
                     .map_err(|e| format!("installer: verify CLI symlink: {e}"))?;
+                if meta.uid() != euid() {
+                    return Err("installer: CLI symlink has wrong owner".to_string());
+                }
                 if !meta.file_type().is_symlink() {
                     return Err("installer: CLI path is not a symlink".to_string());
                 }
@@ -1082,6 +1674,18 @@ impl InstallTransaction {
                         target.display(),
                         exe.display()
                     ));
+                }
+                let resolved = fs::canonicalize(&link)
+                    .map_err(|e| format!("installer: CLI symlink does not resolve: {e}"))?;
+                let expected = fs::canonicalize(&exe)
+                    .map_err(|e| format!("installer: executable does not resolve: {e}"))?;
+                if resolved != expected {
+                    return Err("installer: CLI symlink resolves to another executable".to_string());
+                }
+                let rmeta = fs::metadata(&resolved)
+                    .map_err(|e| format!("installer: stat resolved CLI: {e}"))?;
+                if rmeta.permissions().mode() & 0o111 == 0 {
+                    return Err("installer: CLI target is not executable".to_string());
                 }
             }
             TargetOs::Linux => {
@@ -1098,22 +1702,18 @@ impl InstallTransaction {
                 if meta.permissions().mode() & 0o111 == 0 {
                     return Err("installer: installed executable is not executable".to_string());
                 }
-                let desktop =
-                    fs::read_to_string(self.root.join(".local/share/applications/singctl.desktop"))
-                        .map_err(|e| format!("installer: verify desktop file: {e}"))?;
-                if !desktop.contains(DESKTOP_MARKER)
-                    || !desktop.contains(bin.to_string_lossy().as_ref())
-                    || !desktop.contains(" gui")
-                {
-                    return Err("installer: desktop entry failed verification".to_string());
-                }
-                let unit = fs::read_to_string(
-                    self.root
-                        .join(".config/systemd/user/com.singctl.proxy.service"),
-                )
-                .map_err(|e| format!("installer: verify systemd unit: {e}"))?;
-                if !unit.contains(LINUX_UNIT_MARKER) || !unit.contains("--daemon") {
-                    return Err("installer: user unit failed verification".to_string());
+                let desktop_path = self.root.join(".local/share/applications/singctl.desktop");
+                let desktop = fs::read_to_string(&desktop_path)
+                    .map_err(|e| format!("installer: verify desktop file: {e}"))?;
+                verify_linux_desktop_content(&desktop, &bin)?;
+                let unit_path = self
+                    .root
+                    .join(".config/systemd/user/com.singctl.proxy.service");
+                let unit = fs::read_to_string(&unit_path)
+                    .map_err(|e| format!("installer: verify systemd unit: {e}"))?;
+                verify_linux_unit_content(&unit, &bin, Path::new(&self.journal.config_dir))?;
+                for p in [&bin, &desktop_path, &unit_path] {
+                    require_owner_uid(p, euid())?;
                 }
             }
         }
@@ -1188,6 +1788,7 @@ fn target_matches_planned(
     kind: UnitKind,
     new_sha: Option<&str>,
     new_link: Option<&str>,
+    new_extension_sha: Option<&str>,
 ) -> Result<bool, String> {
     let meta = match fs::symlink_metadata(target) {
         Ok(m) => m,
@@ -1210,7 +1811,21 @@ fn target_matches_planned(
             let Ok(text) = fs::read_to_string(&plist) else {
                 return Ok(false);
             };
-            Ok(text.contains(APP_MANAGED_KEY))
+            if !text.contains(APP_MANAGED_KEY) {
+                return Ok(false);
+            }
+            let ext_dir = target
+                .join("Contents")
+                .join("Library")
+                .join("SystemExtensions")
+                .join(EXTENSION_BUNDLE_NAME);
+            match new_extension_sha {
+                Some(expected) => match verify_system_extension_bundle(&ext_dir) {
+                    Ok(info) => Ok(info.digest == expected),
+                    Err(_) => Ok(false),
+                },
+                None => Ok(fs::symlink_metadata(&ext_dir).is_err()),
+            }
         }
         UnitKind::File => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1233,17 +1848,57 @@ fn target_matches_planned(
     }
 }
 
+fn validate_journal_dir(root: &Path, raw: &str, prefix: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    reject_symlink_ancestors(&path)?;
+    if path.parent() != Some(root) {
+        return Err(format!(
+            "installer: journal directory {} escapes target root {}",
+            path.display(),
+            root.display()
+        ));
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Err("installer: journal directory has invalid name".to_string());
+    };
+    if !name.starts_with(prefix) {
+        return Err(format!(
+            "installer: journal directory {} has unexpected prefix",
+            path.display()
+        ));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "installer: journal directory {} is not a regular directory",
+                path.display()
+            ));
+        }
+        if meta.uid() != euid() {
+            return Err(format!(
+                "installer: journal directory {} owned by uid {} (expected {})",
+                path.display(),
+                meta.uid(),
+                euid()
+            ));
+        }
+    }
+    Ok(path)
+}
+
 fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> {
     let root = PathBuf::from(&journal.root);
     let config_dir = PathBuf::from(&journal.config_dir);
-    let backup = PathBuf::from(&journal.backup_dir);
+    reject_symlink_ancestors(&root)?;
+    reject_symlink_ancestors(&config_dir)?;
+    let backup = validate_journal_dir(&root, &journal.backup_dir, ".singctl-backup-")?;
+    let _stage = validate_journal_dir(&root, &journal.stage_dir, ".singctl-stage-")?;
     let mut removed_new = Vec::new();
     let mut restored = Vec::new();
     if !backup.exists() {
         // Crash happened during/after commit (backup already removed). Keep
         // the committed install and state; only the journal/stage remain.
-        let stage = PathBuf::from(&journal.stage_dir);
-        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_dir_all(&_stage);
         return Ok(RecoveryReport {
             restored,
             removed_new,
@@ -1263,6 +1918,7 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                     u.kind,
                     u.new_sha256.as_deref(),
                     u.new_link_target.as_deref(),
+                    u.extension_sha256.as_deref(),
                 )?
             {
                 return Err(format!(
@@ -1282,6 +1938,7 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                 u.kind,
                 u.new_sha256.as_deref(),
                 u.new_link_target.as_deref(),
+                u.extension_sha256.as_deref(),
             )?
         {
             return Err(format!(
@@ -1307,6 +1964,7 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                     u.kind,
                     u.new_sha256.as_deref(),
                     u.new_link_target.as_deref(),
+                    u.extension_sha256.as_deref(),
                 )? {
                     remove_path_any(&target)?;
                     removed_new.push(u.rel.clone());
@@ -1318,8 +1976,7 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                 }
             }
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("installer: create parent for restore: {e}"))?;
+                ensure_safe_parent(&root, parent)?;
             }
             fs::rename(&bak, &target)
                 .map_err(|e| format!("installer: restore {} from backup: {e}", target.display()))?;
@@ -1330,6 +1987,7 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                 u.kind,
                 u.new_sha256.as_deref(),
                 u.new_link_target.as_deref(),
+                u.extension_sha256.as_deref(),
             )?
         {
             remove_path_any(&target)?;
@@ -1346,13 +2004,13 @@ fn rollback_journal(journal: &InstallJournal) -> Result<RecoveryReport, String> 
                 bak_state.display()
             )
         })?;
-        ensure_private_dir(&config_dir)?;
+        reject_symlink_ancestors(&config_dir)?;
+        require_owner_uid(&config_dir, euid())?;
         atomic_write(&state_path, &data, FILE_MODE)?;
     } else {
         remove_if_exists(&state_path)?;
     }
-    let stage = PathBuf::from(&journal.stage_dir);
-    let _ = fs::remove_dir_all(&stage);
+    let _ = fs::remove_dir_all(&_stage);
     Ok(RecoveryReport {
         restored,
         removed_new,
@@ -1375,6 +2033,7 @@ mod tests {
                 SEQ.fetch_add(1, Ordering::Relaxed)
             ));
             fs::create_dir_all(&p).unwrap();
+            let p = fs::canonicalize(&p).unwrap_or(p);
             Self(p)
         }
     }

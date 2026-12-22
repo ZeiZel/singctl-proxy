@@ -196,13 +196,13 @@ pub fn recover_state(dir: &Path) -> Result<(), String> {
     let sock = socket_path(dir);
     socket_probe(&sock)?;
     let inst = instance_path(dir);
-    if let Ok(md) = fs::symlink_metadata(&inst) {
-        if md.file_type().is_symlink() || !md.is_file() || md.uid() != euid() {
-            return Err(format!(
-                "refusing to remove advertisement {} (not a regular file owned by the current user)",
-                inst.display()
-            ));
-        }
+    if let Ok(md) = fs::symlink_metadata(&inst)
+        && (md.file_type().is_symlink() || !md.is_file() || md.uid() != euid())
+    {
+        return Err(format!(
+            "refusing to remove advertisement {} (not a regular file owned by the current user)",
+            inst.display()
+        ));
     }
     for p in [sock, inst] {
         match fs::remove_file(&p) {

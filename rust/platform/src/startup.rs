@@ -1,9 +1,10 @@
 use crate::files::{
-    MAX_STATE_BYTES, PUBLIC_FILE_MODE, atomic_write, ensure_private_dir, read_limited,
-    remove_if_exists,
+    MAX_STATE_BYTES, PUBLIC_FILE_MODE, atomic_write, ensure_private_dir, euid, read_limited,
+    reject_symlink_ancestors, remove_if_exists, require_owner_uid,
 };
 use crate::netstate::TargetOs;
 use crate::osrun::CommandRunner;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -133,6 +134,250 @@ WantedBy=default.target\n",
     ))
 }
 
+fn parse_systemd_value(value: &str) -> String {
+    let v = value.trim();
+    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
+        let inner = &v[1..v.len() - 1];
+        let mut out = String::new();
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => out.push(other),
+                    None => return String::new(),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    } else {
+        v.to_string()
+    }
+}
+
+/// Validate generated LaunchAgent plist semantics (marker, foreground
+/// `--daemon`, config dir, RunAtLoad/KeepAlive, no hardcoded `--vpn`).
+pub fn verify_mac_launch_agent_content(
+    content: &str,
+    expected_bin: &Path,
+    expected_config: &Path,
+) -> Result<(), String> {
+    if !content.contains(MAC_PLIST_MARKER) {
+        return Err("startup: LaunchAgent is missing managed marker".to_string());
+    }
+    let value = plist::Value::from_reader(std::io::Cursor::new(content.as_bytes()))
+        .map_err(|e| format!("startup: LaunchAgent plist parse failed: {e}"))?;
+    let dict = value
+        .as_dictionary()
+        .ok_or_else(|| "startup: LaunchAgent plist root is not a dictionary".to_string())?;
+    let label = dict
+        .get("Label")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| "startup: LaunchAgent missing Label".to_string())?;
+    if label != AGENT_LABEL {
+        return Err(format!(
+            "startup: LaunchAgent Label {label:?} is not {AGENT_LABEL}"
+        ));
+    }
+    let args = dict
+        .get("ProgramArguments")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "startup: LaunchAgent missing ProgramArguments".to_string())?;
+    let args: Vec<String> = args
+        .iter()
+        .map(|v| v.as_string().map(|s| s.to_string()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "startup: LaunchAgent ProgramArguments must be strings".to_string())?;
+    let bin = validate_bin(expected_bin)?;
+    let config = validate_config_dir(expected_config)?;
+    if args.len() != 2 || args[0] != bin || args[1] != "--daemon" {
+        return Err(format!(
+            "startup: LaunchAgent ProgramArguments must be [bin, --daemon], got {args:?}"
+        ));
+    }
+    if args.iter().any(|a| a == "--vpn" || a == "--proxy") {
+        return Err("startup: LaunchAgent must not hardcode a startup mode".to_string());
+    }
+    let env = dict
+        .get("EnvironmentVariables")
+        .and_then(|v| v.as_dictionary())
+        .ok_or_else(|| "startup: LaunchAgent missing EnvironmentVariables".to_string())?;
+    let cfg_val = env
+        .get("SINGCTL_CONFIG_DIR")
+        .and_then(|v| v.as_string())
+        .ok_or_else(|| "startup: LaunchAgent missing SINGCTL_CONFIG_DIR".to_string())?;
+    if cfg_val != config {
+        return Err(format!(
+            "startup: LaunchAgent config dir {cfg_val:?} does not match {config:?}"
+        ));
+    }
+    for key in ["RunAtLoad", "KeepAlive"] {
+        let bool_true = dict.get(key).and_then(|v| v.as_boolean()).unwrap_or(false);
+        if !bool_true {
+            return Err(format!("startup: LaunchAgent {key} must be true"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate generated systemd --user unit semantics, including exact quoted
+/// ExecStart for paths with spaces and absence of hardcoded mode flags.
+pub fn verify_linux_unit_content(
+    content: &str,
+    expected_bin: &Path,
+    expected_config: &Path,
+) -> Result<(), String> {
+    if !content.contains(LINUX_UNIT_MARKER) {
+        return Err("startup: user unit is missing managed marker".to_string());
+    }
+    let bin = validate_bin(expected_bin)?;
+    let config = validate_config_dir(expected_config)?;
+    let mut section = String::new();
+    let mut found_unit = false;
+    let mut found_service = false;
+    let mut found_install = false;
+    let mut exec_count = 0usize;
+    let mut exec_value = String::new();
+    let mut env_value = String::new();
+    let mut unit_type = String::new();
+    let mut wanted_by = String::new();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            match section.as_str() {
+                "Unit" => found_unit = true,
+                "Service" => found_service = true,
+                "Install" => found_install = true,
+                _ => {}
+            }
+            continue;
+        }
+        if line.contains("--vpn") || line.contains("--proxy") {
+            return Err("startup: user unit must not hardcode a startup mode".to_string());
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(format!("startup: malformed unit line {line:?}"));
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match (section.as_str(), key) {
+            ("Service", "ExecStart") => {
+                exec_count += 1;
+                exec_value = value.to_string();
+            }
+            ("Service", "Environment") => {
+                if value.starts_with("SINGCTL_CONFIG_DIR=") {
+                    env_value = value.to_string();
+                }
+            }
+            ("Service", "Type") => unit_type = parse_systemd_value(value),
+            ("Install", "WantedBy") => wanted_by = value.to_string(),
+            _ => {}
+        }
+    }
+    if !(found_unit && found_service && found_install) {
+        return Err("startup: user unit missing Unit/Service/Install section".to_string());
+    }
+    if exec_count != 1 {
+        return Err(format!(
+            "startup: user unit must have exactly one ExecStart (found {exec_count})"
+        ));
+    }
+    let expected_exec = format!("{} --daemon", systemd_quote(&bin));
+    if exec_value != expected_exec {
+        return Err(format!(
+            "startup: user unit ExecStart {exec_value:?} does not match {expected_exec:?}"
+        ));
+    }
+    let expected_env = format!("SINGCTL_CONFIG_DIR={}", systemd_quote(&config));
+    if env_value != expected_env {
+        return Err(format!(
+            "startup: user unit Environment {env_value:?} does not match {expected_env:?}"
+        ));
+    }
+    if unit_type != "simple" {
+        return Err(format!(
+            "startup: user unit Type must be simple, got {unit_type:?}"
+        ));
+    }
+    if !wanted_by.split_whitespace().any(|v| v == "default.target") {
+        return Err("startup: user unit must be WantedBy=default.target".to_string());
+    }
+    Ok(())
+}
+
+fn ensure_owned_subdir(home: &Path, dir: &Path, uid: u32) -> Result<(), String> {
+    reject_symlink_ancestors(home)?;
+    let hmeta = std::fs::symlink_metadata(home)
+        .map_err(|e| format!("startup: stat home {}: {e}", home.display()))?;
+    if hmeta.file_type().is_symlink() || !hmeta.is_dir() {
+        return Err(format!(
+            "startup: home {} is not a regular directory",
+            home.display()
+        ));
+    }
+    if hmeta.uid() != uid {
+        return Err(format!(
+            "startup: refusing home {} owned by uid {} (expected {})",
+            home.display(),
+            hmeta.uid(),
+            uid
+        ));
+    }
+    let rel = dir
+        .strip_prefix(home)
+        .map_err(|_| format!("startup: directory {} escapes home", dir.display()))?;
+    let mut cur = home.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(c) => cur.push(c),
+            _ => return Err(format!("startup: unsafe directory path {}", dir.display())),
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "startup: refusing symlinked/non-directory component {}",
+                        cur.display()
+                    ));
+                }
+                if meta.uid() != uid {
+                    return Err(format!(
+                        "startup: refusing {} owned by uid {} (expected {})",
+                        cur.display(),
+                        meta.uid(),
+                        uid
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)
+                    .map_err(|e| format!("startup: create directory {}: {e}", cur.display()))?;
+                let meta = std::fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("startup: stat {}: {e}", cur.display()))?;
+                if meta.uid() != uid {
+                    return Err(format!(
+                        "startup: created directory {} has unexpected uid {}",
+                        cur.display(),
+                        meta.uid()
+                    ));
+                }
+            }
+            Err(e) => return Err(format!("startup: stat {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupStatus {
     pub installed: bool,
@@ -230,6 +475,19 @@ impl StartupManager {
         self.runner.run(program, args, None)
     }
 
+    pub fn verify(&self, bin: &Path) -> Result<(), String> {
+        let path = self.unit_path();
+        reject_symlink_ancestors(&path)?;
+        require_owner_uid(&path, euid())?;
+        let bytes = read_limited(&path, MAX_STATE_BYTES)?
+            .ok_or_else(|| format!("startup: {} is not installed", path.display()))?;
+        let text = String::from_utf8_lossy(&bytes);
+        match self.os {
+            TargetOs::MacOs => verify_mac_launch_agent_content(&text, bin, &self.config_dir),
+            TargetOs::Linux => verify_linux_unit_content(&text, bin, &self.config_dir),
+        }
+    }
+
     fn run_must(&self, program: &str, args: &[String]) -> Result<(), String> {
         let out = self.run(program, args)?;
         if out.success() {
@@ -247,6 +505,10 @@ impl StartupManager {
     pub fn enable(&self, bin: &Path) -> Result<StartupStatus, String> {
         let content = self.unit_content(bin)?;
         let path = self.unit_path();
+        match self.os {
+            TargetOs::MacOs => verify_mac_launch_agent_content(&content, bin, &self.config_dir)?,
+            TargetOs::Linux => verify_linux_unit_content(&content, bin, &self.config_dir)?,
+        }
         let previous = read_limited(&path, MAX_STATE_BYTES)?;
         if let Some(prev) = previous.as_ref() {
             let text = String::from_utf8_lossy(prev);
@@ -256,12 +518,13 @@ impl StartupManager {
                     path.display()
                 ));
             }
+            require_owner_uid(&path, euid())?;
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("startup: create directory {}: {e}", parent.display()))?;
+            ensure_owned_subdir(&self.home, parent, euid())?;
         }
         atomic_write(&path, content.as_bytes(), PUBLIC_FILE_MODE)?;
+        require_owner_uid(&path, euid())?;
         let result: Result<(), String> = (|| match self.os {
             TargetOs::MacOs => {
                 let domain = format!("gui/{}/{AGENT_LABEL}", self.uid);
@@ -332,6 +595,7 @@ impl StartupManager {
                     path.display()
                 ));
             }
+            require_owner_uid(&path, euid())?;
         } else {
             return self.status();
         }

@@ -16,7 +16,11 @@ CARGO_BUILD_JOBS=3 cargo fmt --check
 CARGO_BUILD_JOBS=3 cargo clippy --all-targets -- -D warnings
 CARGO_BUILD_JOBS=3 cargo test
 CARGO_BUILD_JOBS=3 cargo build --release
+CARGO_BUILD_JOBS=3 cargo build --bin singctl-netext
 ```
+
+`cargo build --release` builds both the library and the optional `singctl-netext` target on macOS.
+The extension target is compile/link-only evidence; it has not been signed, activated or run.
 
 ## Shared CLI contract for sibling crates
 
@@ -39,6 +43,11 @@ let reply = singctl_platform::handle("SYSPROXY-STATUS", "", config_dir)?;
 * `Platform::vpn_controller()` exposes the default `VpnOsController` for DNS/network/fail-closed
   integration; sibling crates can also build `Platform` from explicit `PlatformDeps` (see
   `packaging/docs/integration.md`).
+* `macos_native::{activation_status, request_activation}` expose the explicit System Extension
+  activation/approval phase (non-macOS returns `failed`/error; tests only exercise the pure state
+  machine and initial status, never a live request).
+* `neetext::{verify_system_extension_bundle, bundle_content_digest, netext_info_plist}` support
+  packaging and ownership/checksum verification of the optional native `.systemextension`.
 
 All state files (`sysproxy.ini`, `sysproxy-ownership.json`, `dns-journal.json`,
 `proxied-apps.json`, `vpn-fail-closed`, `install-state.json`, `install-journal.json`) live under
@@ -46,8 +55,13 @@ All state files (`sysproxy.ini`, `sysproxy-ownership.json`, `dns-journal.json`,
 
 ## Packaging assets
 
-* `packaging/macos/Info.plist.template` — `.app` bundle metadata (`SingctlManaged`, GUI launch env).
+* `packaging/macos/Info.plist.template` — `.app` bundle metadata (`SingctlManaged`, GUI launch env,
+  `NSSystemExtensionUsageDescription`).
 * `packaging/macos/com.singctl.proxy.plist.template` — per-user LaunchAgent (`--daemon`).
+* `packaging/macos/stage-netext-bundle.sh`, `netext-Info.plist.template`,
+  `ProxyExtension.entitlements` — stage the optional native Rust
+  `com.singctl.proxy.netext.systemextension` bundle (structure verified; signing and
+  activation remain separate explicit steps; script never signs).
 * `packaging/linux/singctl.desktop.template` — desktop shortcut opening `singctl gui`.
 * `packaging/linux/com.singctl.proxy.service.template` — per-user disabled systemd unit.
 * `packaging/singctl-proxy-rules.example.ini` — generic rules template.
@@ -55,8 +69,50 @@ All state files (`sysproxy.ini`, `sysproxy-ownership.json`, `dns-journal.json`,
   per-user layout helpers with checksummed shell manifests, backup/rollback and ownership-checked
   uninstall. The canonical transactional installer is `singctl_platform::installer` (exclusive lock,
   free-space check, same-filesystem staging, crash journal/recovery, update transactions).
-* `packaging/docs/integration.md` — VPN/network/DNS/cleanup, startup and installer integration
-  contracts, support matrix and known gaps.
+* `packaging/docs/integration.md` — VPN/network/DNS/cleanup, startup, installer and native
+  Network Extension integration contracts, support matrix and known gaps.
+
+## Native macOS Network Extension target (optional, compile-only here)
+
+`cargo build --bin singctl-netext` builds the optional Rust extension executable
+(`src/bin/singctl-netext.rs`, `src/netext_provider.rs`, `src/macos_native.rs`,
+`src/netext_core.rs`) using `objc2-network-extension` / `objc2-system-extensions`:
+
+* pure/tested `netext_core`: exact bundle-ID target rules, provider runtime/counters,
+  typed versioned JSON provider IPC (`ping`, `status`, `getConfig`, `reloadConfig`),
+  SOCKS5 RFC 1928 framing ported from legacy Swift tests, and explicit
+  activation/approval state machine (`idle`, `requesting`, `needs-user-approval`,
+  `activated`, `activated-pending-reboot`, `failed`);
+* `NETransparentProxyProvider` subclass with `startProxy` rule configuration
+  (TCP/UDP outbound), flow source-app filtering, typed `handleAppMessage` IPC,
+  and TCP SOCKS relay over BSD sockets; captured UDP flows currently fail closed
+  (opened then closed) instead of being relayed — no direct leak is claimed, and
+  UDP relay remains a missing acceptance case;
+* `OSSystemExtensionRequest` activation delegate that records approval, completion,
+  reboot-required and full domain/code errors without claiming approval prematurely;
+* bundle helpers `netext_info_plist`, `netext_entitlements_plist`,
+  `verify_system_extension_bundle`, `bundle_content_digest` and optional installer
+  embedding (`with_system_extension_executable` / `with_system_extension_bundle`).
+
+Nothing here signs, installs, activates or runs the system extension in tests. The
+extension is an explicit optional exception to the one-binary core; without it the
+service and per-app routing still fail closed with specific status/errors.
+
+## Installer hardening
+
+* Rejects symlinked ancestors before chmod/copy/uninstall for root, config dir,
+  parent dirs, source binary, extension bundle and uninstall targets.
+* Requires strict current-user ownership of root/config/state/journal/targets
+  (installer and startup manager), and validates backup/stage journal directories
+  stay as direct children of the target root.
+* Refuses to overwrite unmanaged or user-modified installed files during both
+  install/upgrade and uninstall (preserves edits and previous install state).
+* Verifies CLI symlink resolution/executability, parsed host `Info.plist`,
+  embedded extension bundle digest, desktop entry semantics and systemd/Linux and
+  launchd/plist startup semantics (public `verify_*` helpers).
+* Shell packaging helpers mirror the same symlink/owner/preservation rules and
+  checksummed manifests; canonical transactional installer remains
+  `singctl_platform::installer`.
 
 ## Layout installed by `singctl_platform::installer`
 

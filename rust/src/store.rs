@@ -300,28 +300,24 @@ impl Store {
         }
         // Note process firewall rules as an explicit runtime limitation so
         // nothing silently claims they are enforced.
-        if let Some(data) = self.read_optional("firewall.json")? {
-            if let Ok(rules) = serde_json::from_slice::<Vec<Rule>>(&data) {
-                let n = rules.iter().filter(|r| !r.process.is_empty()).count();
-                if n > 0 {
-                    warnings.push(format!(
+        if let Some(data) = self.read_optional("firewall.json")?
+            && let Ok(rules) = serde_json::from_slice::<Vec<Rule>>(&data)
+        {
+            let n = rules.iter().filter(|r| !r.process.is_empty()).count();
+            if n > 0 {
+                warnings.push(format!(
                         "firewall.json contains {} process-scoped rule(s); process attribution is best-effort on the userspace proxy and unresolved block rules fail closed",
                         n
                     ));
-                }
             }
         }
-        if let Some(data) = self.read_optional("vpn-fail-closed")? {
-            if String::from_utf8_lossy(&data).trim() == "1" && !cfg!(target_os = "macos") {
-                warnings.push(
-                    "vpn-fail-closed preference is set but VPN fail-closed protection is macOS-only and not available in this build".to_string(),
-                );
-            } else if String::from_utf8_lossy(&data).trim() == "1" {
-                warnings.push(
-                    "vpn-fail-closed preference is preserved, but the TUN fail-closed driver is not implemented in this Rust 1.18 build; VPN mode fails closed instead of pretending to protect"
-                        .to_string(),
-                );
-            }
+        if let Some(data) = self.read_optional("vpn-fail-closed")?
+            && String::from_utf8_lossy(&data).trim() == "1"
+            && !cfg!(target_os = "macos")
+        {
+            warnings.push(
+                "vpn-fail-closed preference is set but VPN fail-closed protection is macOS-only; not active on this platform".to_string(),
+            );
         }
         let migrated = !marker_matches;
         // Only write the migration marker when all present files validated.
@@ -335,18 +331,16 @@ impl Store {
                 Err(e) => warnings.push(format!("{}: {}", self.path(name).display(), e)),
             }
         }
-        if corruptions.is_empty() {
-            if !marker_matches {
-                let marker = serde_json::json!({
-                    "version": STORE_VERSION,
-                    "migrated_at": now_rfc3339(),
-                    "source_hash": source_hash,
-                    "files": present,
-                    "backup_dir": backup_dir,
-                });
-                let bytes = go_json_pretty(&marker).map_err(other_io)?;
-                atomic_write(&marker_path, &bytes, 0o600)?;
-            }
+        if corruptions.is_empty() && !marker_matches {
+            let marker = serde_json::json!({
+                "version": STORE_VERSION,
+                "migrated_at": now_rfc3339(),
+                "source_hash": source_hash,
+                "files": present,
+                "backup_dir": backup_dir,
+            });
+            let bytes = go_json_pretty(&marker).map_err(other_io)?;
+            atomic_write(&marker_path, &bytes, 0o600)?;
         }
         self.report = MigrationReport {
             migrated,

@@ -23,6 +23,9 @@ use crate::settings::{DEFAULT_CLASH_API, Settings};
 use crate::store::{StateDoc, Store, go_json_pretty};
 use crate::sub::{HttpFetcher, Subscription, SubscriptionFetcher};
 use crate::util::{atomic_write, now_rfc3339, random_hex};
+use crate::vpn::{
+    VPN_UNAVAILABLE_PREFIX, VpnDepsProvider, VpnManager, VpnStartParams, default_vpn_deps_provider,
+};
 
 const PLATFORM_VERBS: &[&str] = &[
     "SYSPROXY-STATUS",
@@ -132,6 +135,7 @@ pub struct Service {
     pub logger: Arc<Logger>,
     pub route: Arc<RouteState>,
     pub proxy: Arc<ProxyManager>,
+    pub vpn: Arc<VpnManager>,
     pub fetcher: Arc<dyn SubscriptionFetcher>,
     engine_available: bool,
     settings: Mutex<RuntimeSettings>,
@@ -148,6 +152,7 @@ pub struct Service {
     probe_task: Mutex<Option<JoinHandle<()>>>,
     refresher_task: Mutex<Option<JoinHandle<()>>>,
     update_task: Mutex<Option<JoinHandle<()>>>,
+    net_watch_task: Mutex<Option<JoinHandle<()>>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_flag: AtomicBool,
     advertise: AtomicBool,
@@ -160,6 +165,7 @@ impl Service {
             cfg,
             Arc::new(SystemConnector),
             crate::engine_bridge::engine_available(),
+            default_vpn_deps_provider(),
         )
     }
 
@@ -171,13 +177,25 @@ impl Service {
         cfg: ServiceConfig,
         connector: Arc<dyn Connector>,
     ) -> Result<Arc<Service>, String> {
-        Self::open_inner(cfg, connector, true)
+        Self::open_inner(cfg, connector, true, default_vpn_deps_provider())
+    }
+
+    /// Test/embedding constructor with explicit connector and VPN OS/TUN
+    /// providers (the production VPN adapter is only constructed lazily when
+    /// `MODE vpn` is requested, so proxy tests never touch OS/TUN state).
+    pub fn open_with_components(
+        cfg: ServiceConfig,
+        connector: Arc<dyn Connector>,
+        vpn_deps_provider: VpnDepsProvider,
+    ) -> Result<Arc<Service>, String> {
+        Self::open_inner(cfg, connector, true, vpn_deps_provider)
     }
 
     fn open_inner(
         cfg: ServiceConfig,
         connector: Arc<dyn Connector>,
         engine_available: bool,
+        vpn_deps_provider: VpnDepsProvider,
     ) -> Result<Arc<Service>, String> {
         let store = Store::open(&cfg.config_dir)
             .map_err(|e| format!("open config {}: {}", cfg.config_dir.display(), e))?;
@@ -359,34 +377,29 @@ impl Service {
         } else {
             "off".into()
         };
-        let vpn_fail_closed = legacy_vpn_fail_closed;
-        if cfg.vpn_fail_closed {
-            if cfg!(target_os = "macos") {
-                let msg = "warning: --vpn-fail-closed requested, but the TUN blocking driver is not available in this Rust build; preference not claimed as active".to_string();
-                logger.warn(&msg);
-                warnings.push(msg);
-            }
-            // Do not silently persist/claim protection we cannot provide.
-        }
-        if vpn_fail_closed {
-            let msg = "vpn-fail-closed is preserved on disk but not active: VPN/TUN mode and blocking TUN driver are unavailable in this build".to_string();
-            logger.warn(&msg);
-            warnings.push(msg);
-        }
-        if saved_settings
+        let saved_vpn_fail_closed = saved_settings
             .as_ref()
             .and_then(|s| s.vpn_fail_closed)
-            .unwrap_or(false)
-        {
-            let msg = "settings VPNFailClosed=true is preserved but not active: VPN/TUN and blocking TUN driver are unavailable in this build".to_string();
+            .unwrap_or(legacy_vpn_fail_closed);
+        let vpn_fail_closed = if cfg!(target_os = "macos") {
+            if cfg.vpn_fail_closed {
+                true
+            } else {
+                saved_vpn_fail_closed
+            }
+        } else {
+            false
+        };
+        if !cfg!(target_os = "macos") && saved_vpn_fail_closed {
+            let msg = "vpn-fail-closed preference is preserved on disk but macOS-only; not active on this platform".to_string();
             logger.warn(&msg);
             warnings.push(msg);
         }
-        if autostart_mode == "vpn" {
-            warnings.push(
-                "autostart mode is vpn, which is not available in this build; startup will stay off and report the error"
-                    .into(),
-            );
+        if cfg.vpn_fail_closed && !cfg!(target_os = "macos") {
+            let msg =
+                "--vpn-fail-closed is supported only on macOS; preference ignored".to_string();
+            logger.warn(&msg);
+            warnings.push(msg);
         }
         if socks_port != 0 && !(1..=65534).contains(&socks_port) {
             return Err(format!(
@@ -455,12 +468,14 @@ impl Service {
         ));
         let _ = proxy_addr;
 
+        let vpn = Arc::new(VpnManager::new(cfg.config_dir.clone(), vpn_deps_provider));
         let svc = Arc::new(Service {
             config_dir: cfg.config_dir.clone(),
             store,
             logger,
             route,
             proxy,
+            vpn,
             fetcher,
             engine_available,
             settings: Mutex::new(RuntimeSettings {
@@ -488,6 +503,7 @@ impl Service {
             probe_task: Mutex::new(None),
             refresher_task: Mutex::new(None),
             update_task: Mutex::new(None),
+            net_watch_task: Mutex::new(None),
             shutdown_tx,
             shutdown_flag: AtomicBool::new(false),
             advertise: AtomicBool::new(false),
@@ -509,7 +525,14 @@ impl Service {
         if !self.advertise.load(Ordering::SeqCst) {
             return;
         }
-        let mode = self.mode_label();
+        let raw_mode = self.mode_label();
+        // A VPN data plane that failed is honestly advertised as off, never
+        // as a protected VPN mode.
+        let mode = if raw_mode == "vpn" && !self.vpn.is_active() {
+            "off".to_string()
+        } else {
+            raw_mode
+        };
         let (clash_addr, clash_secret) = {
             let s = self.settings.lock().unwrap();
             if s.clash_enabled {
@@ -619,6 +642,13 @@ impl Service {
             });
             *self.probe_task.lock().unwrap() = Some(handle);
         }
+        // OS network-change/wake watcher: resets active connections, probes
+        // and engine generation. Disabled in hermetic tests via env.
+        if let Some(handle) =
+            crate::network_watch::spawn(self.clone(), self.shutdown_tx.subscribe())
+        {
+            *self.net_watch_task.lock().unwrap() = Some(handle);
+        }
         // Scheduled update check: startup + periodic. Never installs.
         {
             trigger_auto_update_check(&self.config_dir);
@@ -638,6 +668,23 @@ impl Service {
             });
             *self.update_task.lock().unwrap() = Some(handle);
         }
+    }
+
+    /// Apply a detected OS network/wake change: bump the engine network
+    /// generation (clears engine DNS/pool state), close active proxy
+    /// connections, reset URLTest probes, and invalidate stale probe results.
+    pub fn handle_network_change(&self, reason: &str) -> u64 {
+        let engine_gen = crate::engine_bridge::notify_network_reset(reason);
+        self.proxy.reset_paths();
+        if self.vpn.is_active() {
+            self.vpn.request_reset();
+        }
+        let route_gen = self.route.bump_generation();
+        self.logger.info(&format!(
+            "network reset ({}): active connections closed, probes reset (engine generation {}, route generation {})",
+            reason, engine_gen, route_gen
+        ));
+        engine_gen
     }
 
     async fn run_probe_round(&self, url: &str, tol: i32, generation: u64) {
@@ -676,12 +723,21 @@ impl Service {
         }
         let _ = self.shutdown_tx.send(true);
         let _guard = self.mode_lock.lock().await;
+        if let Err(e) = self.vpn.stop().await {
+            self.logger.warn(&format!("shutdown VPN teardown: {}", e));
+            self.add_warning(&format!("shutdown VPN teardown: {}", e));
+        }
         self.proxy.stop_async().await;
         *self.mode.lock().unwrap() = "off".into();
         for err in platform_shutdown_restore(&self.config_dir) {
             self.logger.warn(&format!("shutdown restore: {}", err));
         }
-        for slot in [&self.probe_task, &self.refresher_task, &self.update_task] {
+        for slot in [
+            &self.probe_task,
+            &self.refresher_task,
+            &self.update_task,
+            &self.net_watch_task,
+        ] {
             if let Some(h) = slot.lock().unwrap().take() {
                 h.abort();
             }
@@ -753,7 +809,32 @@ impl Service {
         let effective = self.effective_links();
         self.route.set_links(effective.clone());
         self.proxy.reset_paths();
-        if preserve_mode && self.mode_label() == "proxy" {
+        if preserve_mode && self.mode_label() == "vpn" {
+            if let Err(e) = self.vpn.stop().await {
+                let msg = format!("VPN teardown during profile update failed: {}", e);
+                self.add_warning(&msg);
+                *self.mode.lock().unwrap() = "off".into();
+                self.update_state_mode("off");
+                self.update_advertisement();
+                return Err(msg);
+            }
+            *self.mode.lock().unwrap() = "off".into();
+            self.update_state_mode("off");
+            if !effective.is_empty() {
+                let fail_closed = self.settings.lock().unwrap().vpn_fail_closed;
+                match self.start_vpn_locked(fail_closed).await {
+                    Ok(()) => {
+                        *self.mode.lock().unwrap() = "vpn".into();
+                        self.update_state_mode("vpn");
+                    }
+                    Err(e) => {
+                        self.update_advertisement();
+                        return Err(e);
+                    }
+                }
+            }
+            self.update_advertisement();
+        } else if preserve_mode && self.mode_label() == "proxy" {
             if effective.is_empty() {
                 // Last key/subscription removed: stop the proxy entirely.
                 if let Err(e) = platform_sysproxy_suspend(&self.config_dir) {
@@ -822,7 +903,7 @@ impl Service {
             save_profile: self.save_profile.load(Ordering::SeqCst),
             autostart_mode: s.autostart_mode.clone(),
             vpn_fail_closed: if cfg!(target_os = "macos") {
-                Some(s.vpn_fail_closed && false)
+                Some(s.vpn_fail_closed)
             } else {
                 None
             },
@@ -833,10 +914,10 @@ impl Service {
     fn persist_settings(&self, s: &Settings) -> Result<(), String> {
         self.store.save_settings(s)?;
         self.store.save_autostart_mode(&s.autostart_mode)?;
-        if cfg!(target_os = "macos") {
-            if let Some(v) = s.vpn_fail_closed {
-                self.store.save_vpn_fail_closed(v)?;
-            }
+        if cfg!(target_os = "macos")
+            && let Some(v) = s.vpn_fail_closed
+        {
+            self.store.save_vpn_fail_closed(v)?;
         }
         Ok(())
     }
@@ -876,9 +957,31 @@ impl Service {
         if let Err(e) = platform_sysproxy_resume(&self.config_dir) {
             let msg = format!("system proxy resume failed: {}", e);
             self.add_warning(&msg);
+            // Never leave listeners running or claim proxy mode after a
+            // failed activation hook.
+            self.proxy.stop_async().await;
+            *self.mode.lock().unwrap() = "off".into();
+            self.update_state_mode("off");
+            self.update_advertisement();
             return Err(msg);
         }
         Ok(())
+    }
+
+    async fn start_vpn_locked(&self, fail_closed: bool) -> Result<(), String> {
+        if !self.engine_available {
+            return Err(format!(
+                "{}: {}",
+                VPN_UNAVAILABLE_PREFIX, ENGINE_UNAVAILABLE_MESSAGE
+            ));
+        }
+        let effective = self.effective_links();
+        if effective.is_empty() {
+            return Err("no key or subscription configured — load a key first".into());
+        }
+        let mut params = VpnStartParams::new(self.route.clone(), self.logger.clone(), effective);
+        params.fail_closed_enabled = cfg!(target_os = "macos") && fail_closed;
+        self.vpn.start(params).await
     }
 
     pub async fn set_mode(&self, mode: &str) -> Result<(), String> {
@@ -895,15 +998,36 @@ impl Service {
                     self.add_warning(&msg);
                     return Err(msg);
                 }
+                let mut vpn_err = None;
+                if let Err(e) = self.vpn.stop().await {
+                    let msg = format!("VPN teardown failed: {}", e);
+                    self.add_warning(&msg);
+                    vpn_err = Some(msg);
+                }
                 *self.mode.lock().unwrap() = "stopping".into();
                 self.proxy.stop_async().await;
                 self.route.reset_probes();
                 *self.mode.lock().unwrap() = "off".into();
                 self.update_state_mode("off");
                 self.update_advertisement();
-                Ok(())
+                match vpn_err {
+                    Some(e) => Err(e),
+                    None => Ok(()),
+                }
             }
             "proxy" => {
+                if self.mode_label() == "vpn" || self.vpn.is_active() {
+                    if let Err(e) = self.vpn.stop().await {
+                        let msg = format!("VPN teardown before proxy failed: {}", e);
+                        self.add_warning(&msg);
+                        *self.mode.lock().unwrap() = "off".into();
+                        self.update_state_mode("off");
+                        self.update_advertisement();
+                        return Err(msg);
+                    }
+                    *self.mode.lock().unwrap() = "off".into();
+                    self.update_state_mode("off");
+                }
                 if self.proxy.is_running() && self.mode_label() == "proxy" {
                     return Ok(());
                 }
@@ -922,9 +1046,34 @@ impl Service {
                 }
             }
             "vpn" => {
-                // Fail closed: no TUN/route driver in this build. Never
-                // pretend VPN protection is active or fall back silently.
-                Err("VPN (TUN) mode is not available in this build: no privileged TUN/route driver is implemented; refusing to report VPN protection (proxy mode remains available)".into())
+                if self.vpn.is_active() && self.mode_label() == "vpn" {
+                    return Ok(());
+                }
+                if self.proxy.is_running() || self.mode_label() == "proxy" {
+                    if let Err(e) = platform_sysproxy_suspend(&self.config_dir) {
+                        let msg = format!("system proxy suspend failed: {}", e);
+                        self.add_warning(&msg);
+                        return Err(msg);
+                    }
+                    self.proxy.stop_async().await;
+                    *self.mode.lock().unwrap() = "off".into();
+                    self.update_state_mode("off");
+                }
+                let fail_closed = self.settings.lock().unwrap().vpn_fail_closed;
+                match self.start_vpn_locked(fail_closed).await {
+                    Ok(()) => {
+                        *self.mode.lock().unwrap() = "vpn".into();
+                        self.update_state_mode("vpn");
+                        self.update_advertisement();
+                        Ok(())
+                    }
+                    Err(e) => {
+                        *self.mode.lock().unwrap() = "off".into();
+                        self.update_state_mode("off");
+                        self.update_advertisement();
+                        Err(e)
+                    }
+                }
             }
             _ => Err(format!("unknown mode {:?}", arg)),
         }
@@ -1131,10 +1280,10 @@ impl Service {
                 }
             }
             self.persist_subscriptions();
-            if changed > 0 {
-                if let Err(e) = self.apply_effective_links(true).await {
-                    return (changed, Some(first_err.unwrap_or(e)));
-                }
+            if changed > 0
+                && let Err(e) = self.apply_effective_links(true).await
+            {
+                return (changed, Some(first_err.unwrap_or(e)));
             }
             (changed, first_err)
         };
@@ -1152,10 +1301,10 @@ impl Service {
             .refresh_subscriptions_inner(Duration::from_secs(120))
             .await
             .map_err(|e| redact_secrets(&e))?;
-        if let Some(e) = first_err {
-            if changed == 0 {
-                return Err(redact_secrets(&e));
-            }
+        if let Some(e) = first_err
+            && changed == 0
+        {
+            return Err(redact_secrets(&e));
         }
         Ok(changed)
     }
@@ -1199,7 +1348,7 @@ impl Service {
                 if !cfg!(target_os = "macos") {
                     return Err("VPN fail-closed protection is supported only on macOS".into());
                 }
-                return Err("VPN fail-closed protection is not available: VPN/TUN blocking driver is not implemented in this build".into());
+                true
             }
             Some(false) => false,
             None => old.vpn_fail_closed.unwrap_or(false),
@@ -1278,6 +1427,27 @@ impl Service {
                 self.update_state_mode("off");
                 return Err(e);
             }
+        } else if prev == "vpn" {
+            if let Err(e) = self.vpn.stop().await {
+                let msg = format!("VPN teardown during settings update failed: {}", e);
+                self.add_warning(&msg);
+            }
+            *self.mode.lock().unwrap() = "off".into();
+            self.update_state_mode("off");
+            if !self.effective_links().is_empty() {
+                match self.start_vpn_locked(vpn_fail_closed).await {
+                    Ok(()) => {
+                        *self.mode.lock().unwrap() = "vpn".into();
+                        self.update_state_mode("vpn");
+                    }
+                    Err(e) => {
+                        self.update_state_mode("off");
+                        self.update_advertisement();
+                        return Err(e);
+                    }
+                }
+            }
+            self.update_advertisement();
         } else if prev == "off" {
             self.update_advertisement();
         }
@@ -1326,21 +1496,42 @@ impl Service {
         Ok(())
     }
 
-    fn status(&self) -> Status {
-        let warning = self.warning();
+    pub fn status(&self) -> Status {
+        let raw_mode = self.mode_label();
+        let mut warning = self.warning();
+        let mut mode = raw_mode.clone();
+        let mut phys_iface = String::new();
+        let mut protection_active = false;
+        let mut vpn_fail_closed = false;
+        if raw_mode == "vpn" {
+            let live = self.vpn.status();
+            phys_iface = live.phys_iface.clone();
+            protection_active = live.protection_active;
+            vpn_fail_closed = live.fail_closed_enabled;
+            if !live.warning.is_empty() {
+                if !warning.is_empty() {
+                    warning.push_str("; ");
+                }
+                warning.push_str(&live.warning);
+            }
+            if !live.active {
+                mode = "off".into();
+                self.update_advertisement();
+            }
+        }
         Status {
             pid: std::process::id() as i32,
-            mode: self.mode_label(),
+            mode,
             started_at: self.started_at.clone(),
             version: crate::VERSION.to_string(),
             cisco_active: false,
             proxy_bypass: false,
-            phys_iface: String::new(),
+            phys_iface,
             netext_supported: cfg!(target_os = "macos"),
             netext_available: false,
             warning,
-            protection_active: false,
-            vpn_fail_closed: false,
+            protection_active,
+            vpn_fail_closed,
         }
     }
 }
@@ -1434,11 +1625,15 @@ pub fn register_handlers(svc: &Arc<Service>, srv: &Server) {
                 if !clash_enabled {
                     return serde_json::to_string(&Traffic::default()).map_err(|e| e.to_string());
                 }
-                if !s.proxy.is_running() {
-                    return Err("clash api: local API is not running (no proxy/VPN mode)".into());
+                if s.proxy.is_running() {
+                    let (up, down) = s.proxy.traffic();
+                    return serde_json::to_string(&Traffic { up, down }).map_err(|e| e.to_string());
                 }
-                let (up, down) = s.proxy.traffic();
-                serde_json::to_string(&Traffic { up, down }).map_err(|e| e.to_string())
+                if s.vpn.is_active() {
+                    let (up, down) = s.vpn.traffic();
+                    return serde_json::to_string(&Traffic { up, down }).map_err(|e| e.to_string());
+                }
+                Err("clash api: local API is not running (no proxy/VPN mode)".into())
             })
         });
     }

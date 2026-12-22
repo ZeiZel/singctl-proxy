@@ -8,10 +8,10 @@ use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::{AbortHandle, JoinHandle};
 
-use crate::engine_bridge::BoxStream;
+use crate::engine_bridge::{BoxStream, UdpRelay};
 use crate::failover::{RouteState, parse_tag_index};
 use crate::firewall::{self, Decision};
 use crate::logger::Logger;
@@ -500,36 +500,34 @@ impl Drop for ConnGuard {
     }
 }
 
-// The placeholder above is intentionally unused; relay is implemented below
-// with a generic client stream so both SOCKS and HTTP paths share it.
-fn spawn_relay<C>(
-    inner: &Arc<ProxyInner>,
-    client: C,
+struct RelaySpec<'a> {
     peer: SocketAddr,
     host: String,
     port: u16,
     dest_ip: String,
-    route: RouteResult,
-    rule_override: Option<&str>,
+    rule_override: Option<&'a str>,
     process_name: Option<String>,
-) where
+}
+
+fn spawn_relay<C>(inner: &Arc<ProxyInner>, client: C, route: RouteResult, spec: RelaySpec<'_>)
+where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let id = random_hex(8);
     let upload = Arc::new(AtomicI64::new(0));
     let download = Arc::new(AtomicI64::new(0));
-    let process = process_name.unwrap_or_default();
+    let process = spec.process_name.unwrap_or_default();
     let meta = ConnMeta {
         id: id.clone(),
         app: process.clone(),
         process,
-        source_ip: peer.ip().to_string(),
-        source_port: peer.port().to_string(),
-        dest_host: host,
-        dest_ip,
-        dest_port: port.to_string(),
+        source_ip: spec.peer.ip().to_string(),
+        source_port: spec.peer.port().to_string(),
+        dest_host: spec.host,
+        dest_ip: spec.dest_ip,
+        dest_port: spec.port.to_string(),
         network: "tcp".into(),
-        rule: rule_override.unwrap_or(&route.rule).to_string(),
+        rule: spec.rule_override.unwrap_or(&route.rule).to_string(),
         chain: vec![route.tag.clone()],
         start: SystemTime::now(),
         upload: upload.clone(),
@@ -589,20 +587,32 @@ async fn handle_socks(
     let handshake = tokio::time::timeout(Duration::from_secs(15), async {
         // Greeting
         let mut hdr = [0u8; 2];
-        stream.read_exact(&mut hdr).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|e| e.to_string())?;
         if hdr[0] != 5 {
             return Err("unsupported SOCKS version".to_string());
         }
         let mut methods = vec![0u8; hdr[1] as usize];
-        stream.read_exact(&mut methods).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut methods)
+            .await
+            .map_err(|e| e.to_string())?;
         if !methods.contains(&0x00) {
             let _ = stream.write_all(&[0x05, 0xFF]).await;
             return Err("SOCKS client offered no no-auth method".to_string());
         }
-        stream.write_all(&[0x05, 0x00]).await.map_err(|e| e.to_string())?;
+        stream
+            .write_all(&[0x05, 0x00])
+            .await
+            .map_err(|e| e.to_string())?;
         // Request
         let mut req = [0u8; 4];
-        stream.read_exact(&mut req).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut req)
+            .await
+            .map_err(|e| e.to_string())?;
         if req[0] != 5 {
             return Err("unsupported SOCKS request version".to_string());
         }
@@ -613,21 +623,33 @@ async fn handle_socks(
         let (host, ip_hint) = match req[3] {
             0x01 => {
                 let mut ip = [0u8; 4];
-                stream.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+                stream
+                    .read_exact(&mut ip)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let addr = Ipv4Addr::from(ip);
                 (addr.to_string(), Some(IpAddr::V4(addr)))
             }
             0x04 => {
                 let mut ip = [0u8; 16];
-                stream.read_exact(&mut ip).await.map_err(|e| e.to_string())?;
+                stream
+                    .read_exact(&mut ip)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let addr = Ipv6Addr::from(ip);
                 (addr.to_string(), Some(IpAddr::V6(addr)))
             }
             0x03 => {
                 let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await.map_err(|e| e.to_string())?;
+                stream
+                    .read_exact(&mut len)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let mut host = vec![0u8; len[0] as usize];
-                stream.read_exact(&mut host).await.map_err(|e| e.to_string())?;
+                stream
+                    .read_exact(&mut host)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let s = String::from_utf8(host).map_err(|_| "invalid SOCKS domain".to_string())?;
                 if s.is_empty() || s.contains('\0') {
                     return Err("invalid SOCKS domain".to_string());
@@ -635,42 +657,49 @@ async fn handle_socks(
                 (s, None)
             }
             other => {
-                let _ = stream.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+                let _ = stream
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
                 return Err(format!("unsupported SOCKS address type {}", other));
             }
         };
         let mut port_b = [0u8; 2];
-        stream.read_exact(&mut port_b).await.map_err(|e| e.to_string())?;
+        stream
+            .read_exact(&mut port_b)
+            .await
+            .map_err(|e| e.to_string())?;
         let port = u16::from_be_bytes(port_b);
-        if cmd == 0x03 {
-            // UDP ASSOCIATE is not tunnelled by the stream-only engine
-            // contract; refuse instead of leaking UDP directly.
-            let _ = stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
-            inner
-                .logger
-                .warn("SOCKS5 UDP ASSOCIATE is not supported by the stream engine bridge; refused (no direct leak)");
-            return Ok::<Option<(String, Option<IpAddr>, u16)>, String>(None);
-        }
-        if cmd != 0x01 {
-            let _ = stream.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        if cmd != 0x01 && cmd != 0x03 {
+            let _ = stream
+                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return Err(format!("unsupported SOCKS command {}", cmd));
         }
-        if port == 0 {
-            let _ = stream.write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await;
+        if cmd == 0x01 && port == 0 {
+            let _ = stream
+                .write_all(&[0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await;
             return Err("SOCKS destination port 0 is invalid".to_string());
         }
-        Ok(Some((host, ip_hint, port)))
+        Ok::<Option<(u8, String, Option<IpAddr>, u16)>, String>(Some((cmd, host, ip_hint, port)))
     })
     .await;
-    let (host, ip_hint, port) = match handshake {
+    let (cmd, host, ip_hint, port) = match handshake {
         Ok(Ok(Some(v))) => v,
         Ok(Ok(None)) => return Ok(()),
         Ok(Err(e)) => return Err(e),
         Err(_) => return Err("SOCKS handshake timed out".to_string()),
     };
+    if cmd == 0x03 {
+        let _ = (host, ip_hint, port);
+        return handle_udp_associate(stream, peer, inner).await;
+    }
     let _ = ip_hint;
-    let rules = inner.state.firewall_rules();
-    let has_process_rule = rules.iter().any(|r| !r.process.is_empty());
+    let has_process_rule = inner
+        .state
+        .firewall_rules()
+        .iter()
+        .any(|r| !r.process.is_empty());
     let process = if has_process_rule {
         resolve_process(peer, inner.socks_port, inner.http_port).await
     } else {
@@ -703,14 +732,381 @@ async fn handle_socks(
     spawn_relay(
         &inner,
         stream,
-        peer,
-        host,
-        port,
-        dest_ip,
         route,
-        Some(&rule),
-        process,
+        RelaySpec {
+            peer,
+            host,
+            port,
+            dest_ip,
+            rule_override: Some(&rule),
+            process_name: process,
+        },
     );
+    Ok(())
+}
+
+struct DirectUdp(UdpSocket);
+
+impl UdpRelay for DirectUdp {
+    fn send<'a>(
+        &'a mut self,
+        data: &'a [u8],
+    ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { self.0.send(data).await.map(|_| ()) })
+    }
+
+    fn recv<'a>(
+        &'a mut self,
+    ) -> Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<u8>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut buf = vec![0u8; 65535];
+            let n = self.0.recv(&mut buf).await?;
+            buf.truncate(n);
+            Ok(buf)
+        })
+    }
+}
+
+#[derive(Clone)]
+enum UdpRouteKind {
+    Tunnel(Arc<RouteState>),
+    Direct,
+}
+
+async fn udp_session_task(
+    route: UdpRouteKind,
+    host: String,
+    port: u16,
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    resp_tx: tokio::sync::mpsc::UnboundedSender<(String, u16, Vec<u8>)>,
+    logger: Arc<Logger>,
+    traffic: Arc<TrafficCounters>,
+) {
+    let mut dgram: Box<dyn UdpRelay> = match route {
+        UdpRouteKind::Direct => match crate::netutil::connect_direct_udp(&host, port).await {
+            Ok(sock) => Box::new(DirectUdp(sock)),
+            Err(e) => {
+                logger.warn(&format!(
+                    "UDP direct relay connect {}:{} failed: {} (explicit firewall allow)",
+                    host, port, e
+                ));
+                return;
+            }
+        },
+        UdpRouteKind::Tunnel(state) => match state.connect_udp_through(&host, port).await {
+            Ok((relay, _tag)) => relay,
+            Err(e) => {
+                logger.warn(&format!(
+                    "UDP relay {}:{} unavailable (fail closed, no direct fallback): {}",
+                    host, port, e
+                ));
+                return;
+            }
+        },
+    };
+    // A UDP relay datagram reader (e.g. VLESS UDP-over-TCP frames) is not
+    // cancel-safe: dropping a recv future mid-frame would corrupt the framing.
+    // Keep each recv awaited to completion; after a response, return to
+    // awaiting the next client datagram without holding a pending recv future
+    // so new requests are sent immediately. On an idle/response timeout drop
+    // the whole session instead of reusing a possibly partial stream; a later
+    // client datagram starts a fresh session.
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            let Some(first) = rx.recv().await else {
+                return;
+            };
+            pending.push(first);
+            while pending.len() < 256 {
+                match rx.try_recv() {
+                    Ok(payload) => pending.push(payload),
+                    Err(_) => break,
+                }
+            }
+        }
+        for payload in pending.drain(..) {
+            if let Err(e) = dgram.send(&payload).await {
+                logger.warn(&format!("UDP tunnel send {}:{} failed: {}", host, port, e));
+                return;
+            }
+        }
+        let recv_timeout = Duration::from_secs(10);
+        match tokio::time::timeout(recv_timeout, dgram.recv()).await {
+            Ok(Ok(data)) => {
+                traffic.down.fetch_add(data.len() as i64, Ordering::Relaxed);
+                if resp_tx.send((host.clone(), port, data)).is_err() {
+                    return;
+                }
+            }
+            Ok(Err(e)) => {
+                logger.warn(&format!("UDP tunnel recv {}:{} failed: {}", host, port, e));
+                return;
+            }
+            Err(_) => {
+                logger.info(&format!(
+                    "UDP tunnel session {}:{} idle/slow response; closing session (no partial stream reuse)",
+                    host, port
+                ));
+                return;
+            }
+        }
+    }
+}
+
+fn parse_socks_udp_packet(data: &[u8]) -> Option<(String, u16, Vec<u8>)> {
+    if data.len() < 4 || data[0] != 0 || data[1] != 0 || data[2] != 0 {
+        return None;
+    }
+    let atyp = data[3];
+    let mut idx = 4usize;
+    let host = match atyp {
+        0x01 => {
+            if data.len() < idx + 4 + 2 {
+                return None;
+            }
+            let ip = Ipv4Addr::new(data[idx], data[idx + 1], data[idx + 2], data[idx + 3]);
+            idx += 4;
+            ip.to_string()
+        }
+        0x04 => {
+            if data.len() < idx + 16 + 2 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&data[idx..idx + 16]);
+            idx += 16;
+            Ipv6Addr::from(octets).to_string()
+        }
+        0x03 => {
+            if data.len() < idx + 1 {
+                return None;
+            }
+            let len = data[idx] as usize;
+            idx += 1;
+            if len == 0 || data.len() < idx + len + 2 {
+                return None;
+            }
+            let host = std::str::from_utf8(&data[idx..idx + len]).ok()?;
+            if host.contains('\0') {
+                return None;
+            }
+            idx += len;
+            host.to_string()
+        }
+        _ => return None,
+    };
+    let port = u16::from_be_bytes([data[idx], data[idx + 1]]);
+    idx += 2;
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host, port, data[idx..].to_vec()))
+}
+
+fn encode_socks_udp_packet(host: &str, port: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 32);
+    out.extend_from_slice(&[0x00, 0x00, 0x00]);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                out.push(0x01);
+                out.extend_from_slice(&v4.octets());
+            }
+            std::net::IpAddr::V6(v6) => {
+                out.push(0x04);
+                out.extend_from_slice(&v6.octets());
+            }
+        }
+    } else {
+        let bytes = host.as_bytes();
+        let len = bytes.len().min(255);
+        out.push(0x03);
+        out.push(len as u8);
+        out.extend_from_slice(&bytes[..len]);
+    }
+    out.extend_from_slice(&port.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+async fn handle_udp_associate(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    inner: Arc<ProxyInner>,
+) -> Result<(), String> {
+    let udp = UdpSocket::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("UDP ASSOCIATE bind failed: {}", e))?;
+    let udp_port = udp
+        .local_addr()
+        .map_err(|e| format!("UDP ASSOCIATE local_addr failed: {}", e))?
+        .port();
+    stream
+        .write_all(&[
+            0x05,
+            0x00,
+            0x00,
+            0x01,
+            127,
+            0,
+            0,
+            1,
+            (udp_port >> 8) as u8,
+            (udp_port & 0xff) as u8,
+        ])
+        .await
+        .map_err(|e| e.to_string())?;
+    let rules = inner.state.firewall_rules();
+    let has_process_rule = rules.iter().any(|r| !r.process.is_empty());
+    let process = if has_process_rule {
+        resolve_process(peer, inner.socks_port, inner.http_port).await
+    } else {
+        None
+    };
+    struct UdpSession {
+        tx: tokio::sync::mpsc::Sender<Vec<u8>>,
+        abort: AbortHandle,
+    }
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<(String, u16, Vec<u8>)>();
+    let mut sessions: HashMap<(String, u16), UdpSession> = HashMap::new();
+    let mut client_addr: Option<SocketAddr> = None;
+    let mut buf = vec![0u8; 65535];
+    let mut ctrl = [0u8; 64];
+    loop {
+        tokio::select! {
+            r = stream.read(&mut ctrl) => {
+                match r {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+            r = udp.recv_from(&mut buf) => {
+                let (n, from) = match r {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                if from.ip() != peer.ip() {
+                    continue;
+                }
+                // Bind the association to the first client UDP socket; other
+                // local sockets cannot hijack replies or inject datagrams.
+                if let Some(existing) = client_addr {
+                    if existing != from {
+                        continue;
+                    }
+                } else {
+                    client_addr = Some(from);
+                }
+                let Some((host, dport, payload)) = parse_socks_udp_packet(&buf[..n]) else {
+                    continue;
+                };
+                let ip_hint = host.parse::<IpAddr>().ok();
+                // Re-read firewall rules per datagram so newly added block
+                // rules take effect immediately on a live UDP association.
+                let rules = inner.state.firewall_rules();
+                let route_kind = match firewall::evaluate(&rules, &host, ip_hint, process.as_deref()) {
+                    Decision::Block => {
+                        inner.logger.warn(&format!(
+                            "UDP firewall blocked datagram to {}:{}",
+                            host, dport
+                        ));
+                        continue;
+                    }
+                    Decision::UnresolvedProcessBlock => {
+                        inner.logger.warn(
+                            "UDP firewall process-scoped block rule could not be resolved; dropping datagram (fail closed)",
+                        );
+                        continue;
+                    }
+                    Decision::AllowDirect => UdpRouteKind::Direct,
+                    Decision::Proceed => UdpRouteKind::Tunnel(inner.state.clone()),
+                };
+                let key = (host.clone(), dport);
+                let payload_len = payload.len();
+                let mut payload = Some(payload);
+                for _ in 0..2 {
+                    if sessions.get(&key).is_some_and(|e| e.tx.is_closed())
+                        && let Some(old) = sessions.remove(&key)
+                    {
+                        old.abort.abort();
+                    }
+                    if !sessions.contains_key(&key) {
+                        if sessions.len() >= 1024 {
+                            inner.logger.warn(
+                                "UDP association destination limit (1024) reached; dropping datagram",
+                            );
+                            break;
+                        }
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+                        let resp_tx_task = resp_tx.clone();
+                        let logger_task = inner.logger.clone();
+                        let traffic_task = inner.traffic.clone();
+                        let host_task = host.clone();
+                        let handle = tokio::spawn(udp_session_task(
+                            route_kind.clone(),
+                            host_task,
+                            dport,
+                            rx,
+                            resp_tx_task,
+                            logger_task,
+                            traffic_task,
+                        ));
+                        sessions.insert(
+                            key.clone(),
+                            UdpSession {
+                                tx,
+                                abort: handle.abort_handle(),
+                            },
+                        );
+                    }
+                    let Some(entry) = sessions.get(&key) else {
+                        break;
+                    };
+                    let Some(data) = payload.take() else {
+                        break;
+                    };
+                    match entry.tx.try_send(data) {
+                        Ok(()) => {
+                            inner
+                                .traffic
+                                .up
+                                .fetch_add(payload_len as i64, Ordering::Relaxed);
+                            break;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                            inner.logger.warn(&format!(
+                                "UDP association queue for {}:{} is full; dropping datagram",
+                                host, dport
+                            ));
+                            break;
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(data)) => {
+                            if let Some(old) = sessions.remove(&key) {
+                                old.abort.abort();
+                            }
+                            // Retry once by spawning a fresh session for this
+                            // datagram (the previous session ended/timed out).
+                            payload = Some(data);
+                        }
+                    }
+                }
+            }
+            resp = resp_rx.recv() => {
+                let Some((host, dport, data)) = resp else { break };
+                if let Some(to) = client_addr {
+                    let frame = encode_socks_udp_packet(&host, dport, &data);
+                    if udp.send_to(&frame, to).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (_, entry) in sessions.drain() {
+        entry.abort.abort();
+    }
+    drop(resp_tx);
     Ok(())
 }
 
@@ -967,13 +1363,15 @@ async fn handle_http(
             spawn_relay(
                 &inner,
                 stream,
-                peer,
-                host,
-                port,
-                dest_ip,
                 route,
-                Some(&rule),
-                process,
+                RelaySpec {
+                    peer,
+                    host,
+                    port,
+                    dest_ip,
+                    rule_override: Some(&rule),
+                    process_name: process,
+                },
             );
             return Ok(());
         }
@@ -1027,13 +1425,15 @@ async fn handle_http(
     spawn_relay(
         &inner,
         stream,
-        peer,
-        host,
-        port,
-        dest_ip,
         route,
-        Some(&rule),
-        process,
+        RelaySpec {
+            peer,
+            host,
+            port,
+            dest_ip,
+            rule_override: Some(&rule),
+            process_name: process,
+        },
     );
     Ok(())
 }
@@ -1081,10 +1481,11 @@ async fn resolve_process(peer: SocketAddr, socks_port: i32, http_port: i32) -> O
                     matched_name = None;
                 } else if let Some(name) = line.strip_prefix('c') {
                     current_name = name.trim().to_string();
-                } else if let Some(n) = line.strip_prefix('n') {
-                    if n.contains(&needle) && !current_name.is_empty() {
-                        matched_name = Some(current_name.clone());
-                    }
+                } else if let Some(n) = line.strip_prefix('n')
+                    && n.contains(&needle)
+                    && !current_name.is_empty()
+                {
+                    matched_name = Some(current_name.clone());
                 }
             }
             if let Some(name) = matched_name {
@@ -1205,12 +1606,11 @@ async fn handle_clash(
     if !secret.is_empty() {
         let mut ok = false;
         for line in headers.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.eq_ignore_ascii_case("authorization") {
-                    if v.trim() == format!("Bearer {}", secret) {
-                        ok = true;
-                    }
-                }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("authorization")
+                && v.trim() == format!("Bearer {}", secret)
+            {
+                ok = true;
             }
         }
         if !ok {
@@ -1276,10 +1676,10 @@ async fn handle_clash(
         ("DELETE", p) if p.starts_with("/connections/") => {
             let id = &p["/connections/".len()..];
             let entry = { inner.conns.lock().unwrap().remove(id) };
-            if let Some(entry) = entry {
-                if let Some(a) = entry.abort {
-                    a.abort();
-                }
+            if let Some(entry) = entry
+                && let Some(a) = entry.abort
+            {
+                a.abort();
             }
             let _ = stream
                 .write_all(
@@ -1459,12 +1859,13 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&b[i + 1..i + 3]), 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(&String::from_utf8_lossy(&b[i + 1..i + 3]), 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         if b[i] == b'+' {
             out.push(b' ');

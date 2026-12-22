@@ -192,10 +192,11 @@ pub fn spawn_with_program(
 pub fn wait_for_instance(dir: &Path, not_pid: i32, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if let Ok(inst) = control::read_instance(dir) {
-            if inst.pid != not_pid && control::is_current(&inst) {
-                return true;
-            }
+        if let Ok(inst) = control::read_instance(dir)
+            && inst.pid != not_pid
+            && control::is_current(&inst)
+        {
+            return true;
         }
         std::thread::sleep(Duration::from_millis(150));
     }

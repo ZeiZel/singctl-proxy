@@ -124,10 +124,21 @@ Payloads implemented by `handle`:
   Linux and every `APP-*` mutating verb fails with a specific error before spawning/mutating state.
 * `proxied-apps.json` is stored at `<config_dir>/proxied-apps.json` (0600, sorted, atomic); corrupt
   files are reported with the path rather than silently replaced.
-* Remaining gap: Rust does not activate/sign/embed the Apple system extension via
-  `OSSystemExtensionManager`; it consumes the existing approved extension contract. Full Apple
-  extension installation and end-to-end app traffic evidence remain acceptance items on an approved
-  Mac. Linux has no native cgroup/nft per-PID interception router.
+* Native Rust extension target (`singctl-netext`, optional, compile-only here):
+  `macos_native` uses `objc2-system-extensions` (`OSSystemExtensionRequest` delegate) for an
+  explicit activation/approval state machine (`idle`, `requesting`, `needs-user-approval`,
+  `activated`, `activated-pending-reboot`, `failed` with domain/code text). `netext_provider`
+  subclasses `NETransparentProxyProvider` with `objc2-network-extension`: start/stop, TCP/UDP
+  included rules, source signing-ID matching, typed versioned `handleAppMessage` IPC
+  (`ping`/`status`/`getConfig`/`reloadConfig`), and a TCP SOCKS5 relay over BSD sockets.
+  `netext_core` ports SOCKS5 framing and target/IPC/state rules and is tested on synthetic data.
+  UDP flows are captured and closed fail-closed (not relayed yet); TCP/IPC/activation are not
+  exercised live. Bundle staging is supported via `with_system_extension_executable`,
+  `with_system_extension_bundle`, `verify_system_extension_bundle`, `bundle_content_digest`,
+  `packaging/macos/stage-netext-bundle.sh` and `install-macos.sh --extension-bundle`; signing,
+  Developer ID/Team checks and `OSSystemExtensionManager` approval remain external/VM acceptance
+  steps. No per-app traffic coverage is claimed without an approved signed extension on a VM.
+* Linux has no native cgroup/nft per-PID interception router (`PROC-*` env fallback remains).
 
 ## 4. User startup (`startup`)
 
@@ -162,9 +173,21 @@ inst.uninstall()?;                       // ownership/checksum-verified removal,
   verification, `begin`/`rollback` restoring a previous version byte-for-byte, commit cleanup,
   crash recovery after a forgotten transaction (including fresh install and interrupted commit), and
   tampered-target recovery refusal.
-* Uninstall pre-validates every target (marker/checksum/symlink target) before deleting anything;
-  modified/foreign files cause a refusal with everything left in place. It never touches profile
-  files in the config directory.
+* Uninstall pre-validates every target (marker/checksum/extension digest/symlink target/owner)
+  before deleting anything; modified/foreign files cause a refusal with everything left in place.
+  Existing unmanaged or user-edited targets are also refused during upgrade rather than silently
+  replaced. It never touches profile files in the config directory.
+* Symlinked ancestors are rejected before chmod/copy/uninstall (target root, config dir, install
+  parents, source binary, extension bundle, startup unit parents). Target/config/state/journal/
+  backup/stage and startup files require the current effective UID as owner (strict for installer
+  and startup manager); journal backup/stage dirs must be direct `.singctl-*` children of the
+  target root. Free-space is checked before parent creation/copy. Packaging verification parses
+  host `Info.plist`, CLI symlink resolution/executability, extension bundle digest, desktop entry
+  semantics and launchd/systemd unit semantics (`verify_mac_launch_agent_content`,
+  `verify_linux_unit_content`, `verify_linux_desktop_content`, `verify_mac_app_bundle`).
+* Shell packaging helpers (`install-macos.sh`, `install-linux.sh`, `stage-netext-bundle.sh`) use
+  checked absolute paths, symlink-component rejection, owner checks and checksummed manifests;
+  they refuse unmanaged/modified replacements and preserve profiles.
 * Integration sequence for complete uninstall:
   1. Disable startup through `StartupManager::disable()` if enabled.
   2. Call `Platform::shutdown_restore()` (restores owned proxy URL, DNS journal and leaked TUN).
@@ -180,11 +203,15 @@ Automated tests in this crate (mocked runner/temp roots/loopback only) cover INI
 PAC generation and matching, PAC server and rollback, Mac/Linux proxy backends, ownership journals,
 DNS guard/backends, network snapshot parsers and cleanup policy, reset plans, fail-closed detector,
 process parsers/`/proc`, extension contract/status, app store/router, startup unit generation and
-mocked command sequences, installer rollback/recovery/uninstall, shell packaging scripts and raw
-`handle` payloads.
+mocked command sequences, installer rollback/recovery/uninstall, extension executable/prebuilt bundle
+staging and rollback, symlinked-parent/owner-only path refusal, edit preservation, parsed
+plist/desktop/systemd/CLI verification, shell packaging and staging scripts, raw `handle` payloads,
+native extension SOCKS5 framing/control-rule/typed-IPC/activation-state pure tests.
 
 Not yet verified here (explicit missing acceptance evidence): real macOS/Linux VM OS changes (proxy
 persistence across reboot, port busy, DNS restore, TUN/sleep/wake, permission denial, uninstall
-restoration), real DNS resolution checks, real Apple extension approval/traffic capture, signing and
-embedded extension packaging, real network-change event latency, Linux non-GNOME desktops and Linux
-empty-resolver DNS restore, and real TUN packet transfer (owned by the network engine sibling).
+restoration), real DNS resolution checks, real Apple extension approval/traffic capture (the native
+`singctl-netext` target is compile-only, unsigned, and its UDP path is currently fail-closed rather
+than relayed), signing and embedded signed extension packaging, real network-change event latency,
+Linux non-GNOME desktops and Linux empty-resolver DNS restore, real TUN packet transfer, and Linux
+target cross-compilation (only the host macOS target was built here).

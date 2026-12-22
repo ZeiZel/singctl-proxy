@@ -113,10 +113,10 @@ impl Subscription {
         if !self.title.is_empty() {
             return self.title.clone();
         }
-        if let Ok(u) = Url::parse(&self.url) {
-            if let Some(host) = u.host_str() {
-                return host.to_string();
-            }
+        if let Ok(u) = Url::parse(&self.url)
+            && let Some(host) = u.host_str()
+        {
+            return host.to_string();
         }
         self.url.clone()
     }
@@ -197,13 +197,13 @@ impl HttpFetcher {
                 .trim()
                 .to_string());
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > MAX_BODY_SIZE {
-                return Err(format!(
-                    "response body exceeds {} byte cap (wrong URL?)",
-                    MAX_BODY_SIZE
-                ));
-            }
+        if let Some(len) = resp.content_length()
+            && len as usize > MAX_BODY_SIZE
+        {
+            return Err(format!(
+                "response body exceeds {} byte cap (wrong URL?)",
+                MAX_BODY_SIZE
+            ));
         }
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
@@ -272,12 +272,11 @@ pub fn parse_meta_from_headers(headers: &reqwest::header::HeaderMap) -> Meta {
     if let Some(raw) = header_to_string(headers, "profile-title") {
         m.title = decode_title(&raw);
     }
-    if let Some(raw) = header_to_string(headers, "profile-update-interval") {
-        if let Ok(hours) = raw.trim().parse::<i64>() {
-            if hours > 0 {
-                m.update_interval = hours.saturating_mul(3600).saturating_mul(1_000_000_000);
-            }
-        }
+    if let Some(raw) = header_to_string(headers, "profile-update-interval")
+        && let Ok(hours) = raw.trim().parse::<i64>()
+        && hours > 0
+    {
+        m.update_interval = hours.saturating_mul(3600).saturating_mul(1_000_000_000);
     }
     if let Some(raw) = header_to_string(headers, "subscription-userinfo") {
         for field in raw.split(';') {
@@ -307,10 +306,10 @@ fn decode_title(raw: &str) -> String {
     if let Some(payload) = raw.strip_prefix("base64:") {
         let compact = payload.trim();
         for enc in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-            if let Ok(bytes) = enc.decode(compact) {
-                if let Ok(s) = String::from_utf8(bytes) {
-                    return s;
-                }
+            if let Ok(bytes) = enc.decode(compact)
+                && let Ok(s) = String::from_utf8(bytes)
+            {
+                return s;
             }
         }
     }
@@ -393,7 +392,7 @@ pub fn split_links_text(text: &str) -> Vec<String> {
             text.len()
         };
         let tok = text[start..end].trim();
-        let tok = tok.trim_end_matches(|c: char| matches!(c, ',' | ';' | '\r' | '\n' | '\t' | ' '));
+        let tok = tok.trim_end_matches([',', ';', '\r', '\n', '\t', ' ']);
         if !tok.is_empty() {
             out.push(tok.to_string());
         }
@@ -424,12 +423,11 @@ pub fn parse_body(body: &[u8]) -> Result<Vec<String>, String> {
         return res;
     }
     let mut candidate = text.to_string();
-    if let Some(decoded) = decode_b64_any(text) {
-        if let Ok(s) = String::from_utf8(decoded) {
-            if find_link_starts(&s).first().is_some() {
-                candidate = s;
-            }
-        }
+    if let Some(decoded) = decode_b64_any(text)
+        && let Ok(s) = String::from_utf8(decoded)
+        && !find_link_starts(&s).is_empty()
+    {
+        candidate = s;
     }
     let links = split_links_text(&candidate);
     if links.is_empty() {
@@ -472,12 +470,11 @@ fn parse_structured(text: &str) -> Option<Result<Vec<String>, String>> {
         // which then rejects it for having no links.
         return None;
     }
-    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text) {
-        if let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence()) {
-            if !proxies.is_empty() {
-                return Some(clash_links(proxies));
-            }
-        }
+    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(text)
+        && let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence())
+        && !proxies.is_empty()
+    {
+        return Some(clash_links(proxies));
     }
     None
 }
@@ -765,12 +762,12 @@ fn build_hysteria2(
     password: &str,
     host: &str,
     port: i64,
-    up: i64,
-    down: i64,
-    obfs_type: &str,
-    obfs_password: &str,
+    rates: (i64, i64),
+    obfs: (&str, &str),
     tls: &LinkTls,
 ) -> String {
+    let (up, down) = rates;
+    let (obfs_type, obfs_password) = obfs;
     let mut q = Vec::new();
     if !tls.server_name.is_empty() {
         q.push(("sni".into(), tls.server_name.clone()));
@@ -802,11 +799,10 @@ fn build_tuic(
     password: &str,
     host: &str,
     port: i64,
-    congestion: &str,
-    udp_mode: &str,
-    zero_rtt: bool,
+    opts: (&str, &str, bool),
     tls: &LinkTls,
 ) -> String {
+    let (congestion, udp_mode, zero_rtt) = opts;
     let mut q = Vec::new();
     if !tls.server_name.is_empty() {
         q.push(("sni".into(), tls.server_name.clone()));
@@ -938,11 +934,11 @@ fn sb_tls(v: &Value) -> LinkTls {
         reality_pub: String::new(),
         reality_short_id: String::new(),
     };
-    if let Some(r) = t.get("reality") {
-        if value_bool(r, "enabled") {
-            lt.reality_pub = value_str(r, "public_key");
-            lt.reality_short_id = value_str(r, "short_id");
-        }
+    if let Some(r) = t.get("reality")
+        && value_bool(r, "enabled")
+    {
+        lt.reality_pub = value_str(r, "public_key");
+        lt.reality_short_id = value_str(r, "short_id");
     }
     lt
 }
@@ -962,10 +958,10 @@ fn sb_transport(v: &Value) -> LinkTransport {
         mode: value_str(t, "mode"),
         extra: String::new(),
     };
-    if let Some(extra) = t.get("extra") {
-        if !extra.is_null() {
-            lt.extra = serde_json::to_string(extra).unwrap_or_default();
-        }
+    if let Some(extra) = t.get("extra")
+        && !extra.is_null()
+    {
+        lt.extra = serde_json::to_string(extra).unwrap_or_default();
     }
     lt
 }
@@ -1056,10 +1052,8 @@ fn singbox_outbounds(raw: &Value) -> Result<Vec<String>, String> {
                         &value_str(entry, "password"),
                         &server,
                         port,
-                        value_i64(entry, "up_mbps"),
-                        value_i64(entry, "down_mbps"),
-                        &obfs_type,
-                        &obfs_pw,
+                        (value_i64(entry, "up_mbps"), value_i64(entry, "down_mbps")),
+                        (&obfs_type, &obfs_pw),
                         &sb_tls(entry),
                     ));
                 }
@@ -1075,9 +1069,11 @@ fn singbox_outbounds(raw: &Value) -> Result<Vec<String>, String> {
                         &value_str(entry, "password"),
                         &server,
                         port,
-                        &value_str(entry, "congestion_control"),
-                        &value_str(entry, "udp_relay_mode"),
-                        value_bool(entry, "zero_rtt_handshake"),
+                        (
+                            &value_str(entry, "congestion_control"),
+                            &value_str(entry, "udp_relay_mode"),
+                            value_bool(entry, "zero_rtt_handshake"),
+                        ),
                         &sb_tls(entry),
                     ));
                 }
@@ -1153,12 +1149,11 @@ fn clash_transport(p: &serde_yaml::Value) -> LinkTransport {
                     lt.host = vec![host];
                 }
                 lt.mode = yaml_str(x, "mode");
-                if let Some(extra) = x.get("extra") {
-                    if let Ok(v) = serde_json::to_value(extra) {
-                        if !v.is_null() {
-                            lt.extra = serde_json::to_string(&v).unwrap_or_default();
-                        }
-                    }
+                if let Some(extra) = x.get("extra")
+                    && let Ok(v) = serde_json::to_value(extra)
+                    && !v.is_null()
+                {
+                    lt.extra = serde_json::to_string(&v).unwrap_or_default();
                 }
             }
         }
@@ -1231,8 +1226,9 @@ fn clash_links(proxies: &[serde_yaml::Value]) -> Result<Vec<String>, String> {
             }
             "vmess" => {
                 let uuid = yaml_str(p, "uuid");
-                if !server.is_empty() && !uuid.is_empty() {
-                    if let Some(link) = build_vmess(
+                if !server.is_empty()
+                    && !uuid.is_empty()
+                    && let Some(link) = build_vmess(
                         &name,
                         &uuid,
                         &server,
@@ -1240,9 +1236,9 @@ fn clash_links(proxies: &[serde_yaml::Value]) -> Result<Vec<String>, String> {
                         yaml_i64(p, "alterId"),
                         &clash_tls(p),
                         &clash_transport(p),
-                    ) {
-                        links.push(link);
-                    }
+                    )
+                {
+                    links.push(link);
                 }
             }
             "trojan" => {
@@ -1279,10 +1275,8 @@ fn clash_links(proxies: &[serde_yaml::Value]) -> Result<Vec<String>, String> {
                         &yaml_str(p, "password"),
                         &server,
                         port,
-                        yaml_i64(p, "up"),
-                        yaml_i64(p, "down"),
-                        &yaml_str(p, "obfs"),
-                        &yaml_str(p, "obfs-password"),
+                        (yaml_i64(p, "up"), yaml_i64(p, "down")),
+                        (&yaml_str(p, "obfs"), &yaml_str(p, "obfs-password")),
                         &clash_tls(p),
                     ));
                 }
@@ -1296,9 +1290,11 @@ fn clash_links(proxies: &[serde_yaml::Value]) -> Result<Vec<String>, String> {
                         &yaml_str(p, "password"),
                         &server,
                         port,
-                        &yaml_str(p, "congestion-controller"),
-                        &yaml_str(p, "udp-relay-mode"),
-                        yaml_bool(p, "reduce-rtt"),
+                        (
+                            &yaml_str(p, "congestion-controller"),
+                            &yaml_str(p, "udp-relay-mode"),
+                            yaml_bool(p, "reduce-rtt"),
+                        ),
                         &clash_tls(p),
                     ));
                 }

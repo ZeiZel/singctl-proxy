@@ -21,12 +21,20 @@ fn bin() -> &'static str {
 struct TempDir(PathBuf);
 impl TempDir {
     fn new(label: &str) -> Self {
-        // Short base needed for Unix-domain control.sock SUN_LEN limits.
-        let p = std::path::PathBuf::from("/tmp").join(format!(
+        // Short canonical base needed for Unix-domain control.sock SUN_LEN
+        // limits; canonicalizing avoids the /tmp -> /private/tmp symlink which
+        // the platform ownership checks reject for production-like paths.
+        let base = std::fs::canonicalize("/tmp")
+            .ok()
+            .filter(|b| b.join("").exists())
+            .unwrap_or_else(|| {
+                std::fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir())
+            });
+        let p = base.join(format!(
             "sg-{}-{}-{}",
             label,
             std::process::id(),
-            &random_hex(3)
+            random_hex(3)
         ));
         fs::create_dir_all(&p).unwrap();
         TempDir(p)
@@ -120,9 +128,19 @@ fn clean_cmd(dir: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(bin());
     c.args(args);
     c.current_dir(dir);
+    // Isolated temp HOME/config for every child process: never touch the
+    // developer's real home, config, cache or preferences.
+    c.env("HOME", dir);
+    c.env("XDG_CONFIG_HOME", dir.join(".config"));
+    c.env("XDG_CACHE_HOME", dir.join(".cache"));
     c.env("SINGCTL_CONFIG_DIR", dir);
-    // Hermetic tests never perform external update checks.
+    // Hermetic tests never perform external update checks or invoke the OS
+    // network-change watcher (real ifconfig/route queries).
     c.env("SINGCTL_DISABLE_UPDATE_CHECK", "1");
+    c.env("SINGCTL_DISABLE_NETWORK_WATCH", "1");
+    // Safety: CLI child tests must never create real TUN devices/OS routes,
+    // even when the test runner has root privileges.
+    c.env("SINGCTL_DISABLE_TUN", "1");
     for k in [
         "SINGCTL_KEY",
         "SINGCTL_KEYS",
@@ -133,6 +151,11 @@ fn clean_cmd(dir: &Path, args: &[&str]) -> Command {
         "SINGCTL_DAEMON_CHILD",
         "SINGCTL_DAEMON_LOCK_FD",
         "SINGCTL_DAEMON_CLASH_SECRET",
+        "SINGCTL_DAEMON_OFF",
+        "SINGCTL_GUI_SAFE_OFF",
+        "SINGCTL_GUI_LAUNCH",
+        "SINGCTL_UI_PREVIEW",
+        "SINGCTL_UI_SOLID",
     ] {
         c.env_remove(k);
     }
@@ -273,15 +296,20 @@ fn wait_pid_dead_or_zombie(pid: i32, timeout: Duration) -> bool {
     false
 }
 
-const L1: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@a.example.com:443?security=tls#A";
-const L2: &str = "trojan://pw@b.example.com:443?sni=b.example.com#B";
-const L3: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@c.example.com:443?security=tls#C";
-const L4: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@d.example.com:443?security=tls#D";
+// Synthetic links point at an unused loopback port: hermetic tests never
+// dial external hosts or trigger external DNS, even when the real engine is
+// linked (probes/connect attempts fail on loopback immediately).
+const L1: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@127.0.0.1:9?security=tls#A";
+const L2: &str = "trojan://pw@127.0.0.1:9?sni=127.0.0.1#B";
+const L3: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@127.0.0.1:9?security=tls#C";
+const L4: &str = "vless://4ce58870-27d3-489b-87a0-3109db4fb919@127.0.0.1:9?security=tls#D";
 const WG: &str = "[Interface]\nPrivateKey = cHJpdmF0ZQ==\nAddress = 10.0.0.2/32\n\n[Peer]\nPublicKey = cHVibGlj\nEndpoint = 192.0.2.9:51820\nAllowedIPs = 0.0.0.0/0\n";
+
+type MockSubResponse = (u16, String, Vec<(String, String)>);
 
 struct MockSub {
     url: String,
-    state: Arc<Mutex<(u16, String, Vec<(String, String)>)>>,
+    state: Arc<Mutex<MockSubResponse>>,
     stop: Arc<AtomicBool>,
 }
 impl MockSub {
@@ -483,8 +511,21 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
     let clash = free_clash_port(socks);
     let clash_addr = format!("127.0.0.1:{}", clash);
     let port_s = socks.to_string();
-    let proc = FgProcess::start(
-        dir,
+    // Without the engine, --proxy must fail closed off; with the engine,
+    // start this lifecycle test off (explicit --proxy start is covered by the
+    // dedicated loopback engine/CLI tests) so all control verbs below run in
+    // the off state without dialing any server.
+    let initial_args: &[&str] = if cfg!(feature = "engine") {
+        &[
+            "--headless",
+            "--key",
+            L1,
+            "--port",
+            &port_s,
+            "--clash-api",
+            &clash_addr,
+        ]
+    } else {
         &[
             "--headless",
             "--proxy",
@@ -494,29 +535,42 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
             &port_s,
             "--clash-api",
             &clash_addr,
-        ],
-    );
+        ]
+    };
+    let proc = FgProcess::start(dir, initial_args);
     let pid = proc.child.id() as i32;
 
-    // STATUS: this QA checkpoint has no engine linked, so --proxy must fail
-    // closed with unmistakable unavailable status and mode off (no listeners).
+    // STATUS: without the engine --proxy fails closed with unmistakable
+    // unavailable status and mode off (no listeners); with the engine the
+    // service is simply off here.
     let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
     assert_eq!(st["pid"], pid);
     assert_eq!(st["mode"], "off");
     assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
     assert!(st["started_at"].as_str().unwrap().contains('T'));
-    assert!(
-        st["warning"]
-            .as_str()
-            .unwrap_or("")
-            .contains("protocol engine unavailable"),
-        "{st}"
-    );
-    assert!(
-        proc.err().contains("protocol engine unavailable"),
-        "{}",
-        proc.err()
-    );
+    if cfg!(feature = "engine") {
+        assert!(
+            !st["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protocol engine unavailable"),
+            "{st}"
+        );
+        assert!(!proc.err().contains("protocol engine unavailable"));
+    } else {
+        assert!(
+            st["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protocol engine unavailable"),
+            "{st}"
+        );
+        assert!(
+            proc.err().contains("protocol engine unavailable"),
+            "{}",
+            proc.err()
+        );
+    }
 
     // SETTINGS-GET / SET validation and persistence
     let s: Value = serde_json::from_str(&ctl_ok(dir, "SETTINGS-GET", None)).unwrap();
@@ -572,11 +626,19 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
     let bad_json = ctl_err(dir, "SETTINGS-SET", Some("{not-json"));
     assert!(bad_json.contains("bad settings json"));
     if cfg!(target_os = "macos") {
-        let fail_closed = serde_json::json!({"VPNFailClosed": true});
-        let e = ctl_err(dir, "SETTINGS-SET", Some(&fail_closed.to_string()));
-        assert!(
-            e.contains("VPN fail-closed") && e.contains("not available"),
-            "{e}"
+        let mut fail_closed: Value =
+            serde_json::from_str(&ctl_ok(dir, "SETTINGS-GET", None)).unwrap();
+        fail_closed["VPNFailClosed"] = serde_json::json!(true);
+        assert_eq!(
+            ctl_ok(dir, "SETTINGS-SET", Some(&fail_closed.to_string())),
+            "OK"
+        );
+        let got: Value = serde_json::from_str(&ctl_ok(dir, "SETTINGS-GET", None)).unwrap();
+        assert_eq!(got["VPNFailClosed"], true);
+        fail_closed["VPNFailClosed"] = serde_json::json!(false);
+        assert_eq!(
+            ctl_ok(dir, "SETTINGS-SET", Some(&fail_closed.to_string())),
+            "OK"
         );
     }
 
@@ -592,7 +654,7 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
     let keys = ctl_ok(dir, "KEYS-GET", None);
     assert_eq!(keys.lines().count(), 2);
     assert!(keys.lines().nth(1).unwrap().contains("Renamed"));
-    assert!(keys.lines().nth(1).unwrap().contains("b.example.com"));
+    assert!(keys.lines().nth(1).unwrap().contains("127.0.0.1:9"));
     assert!(ctl_err(dir, "KEYS-REMOVE", Some("99")).contains("invalid key index: 99"));
     assert!(ctl_err(dir, "KEYS-REMOVE", Some("nope")).contains("bad index"));
     assert!(ctl_err(dir, "KEYS-RENAME", Some("x foo")).contains("bad index"));
@@ -771,43 +833,72 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
         assert_eq!(ctl_ok(dir, "PROC-LIST-ROUTED", None), "[]");
         assert_eq!(ctl_ok(dir, "APP-LIST-ROUTED", None), "[]");
     }
-    // MODE transitions and fail-closed errors without an engine.
+    // MODE transitions: VPN always fails closed (no TUN driver); proxy fails
+    // closed without the engine, while the engine-linked build starts/stop
+    // listeners explicitly.
     let vpn_err = ctl_err(dir, "MODE", Some("vpn"));
     assert!(
         vpn_err.contains("VPN (TUN) mode is not available"),
         "{vpn_err}"
     );
-    let proxy_err = ctl_err(dir, "MODE", Some("proxy"));
-    assert!(
-        proxy_err.contains("protocol engine unavailable"),
-        "{proxy_err}"
-    );
-    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["mode"], "off");
     assert!(ctl_err(dir, "MODE", Some("bogus")).contains("unknown mode"));
-    assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
-    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["mode"], "off");
-    assert!(ctl(&dir, "TRAFFIC", None).0 != 0);
-    let proxy_err = ctl_err(dir, "MODE", Some("proxy"));
-    assert!(proxy_err.contains("protocol engine unavailable"));
-    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["mode"], "off");
+    if cfg!(feature = "engine") {
+        // Keep one link loaded while exercising proxy listeners (no URLTest
+        // probes with a single member, no outbound dials on loopback:9).
+        assert_eq!(ctl_ok(dir, "MODE", Some("proxy")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "proxy");
+        assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "off");
+        assert!(ctl(dir, "TRAFFIC", None).0 != 0);
+    } else {
+        let proxy_err = ctl_err(dir, "MODE", Some("proxy"));
+        assert!(
+            proxy_err.contains("protocol engine unavailable"),
+            "{proxy_err}"
+        );
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "off");
+        assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "off");
+        assert!(ctl(dir, "TRAFFIC", None).0 != 0);
+        let proxy_err = ctl_err(dir, "MODE", Some("proxy"));
+        assert!(proxy_err.contains("protocol engine unavailable"));
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "off");
+    }
 
     // --status / remote invocation while running: no second instance; remote
-    // --proxy fails closed and leaves the instance off.
+    // --proxy fails closed without engine and enables proxy mode with engine.
     let (code, out, err) = run_cmd(dir, &["--status"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.contains(&format!("singctl: PID {}, mode off", pid)));
-    let (code, _, err) = run_cmd(dir, &["--proxy"]);
-    assert_eq!(code, 1);
-    assert!(err.contains("protocol engine unavailable"), "{err}");
-    let (code, out, err) = run_cmd(dir, &[]);
-    assert_eq!(code, 0, "{err}");
-    assert!(out.contains(&format!("singctl: instance PID {}, mode off", pid)));
-    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["pid"], pid);
-    assert_eq!(st["mode"], "off");
+    let (code, out, err) = run_cmd(dir, &["--proxy"]);
+    if cfg!(feature = "engine") {
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains(&format!("singctl: instance PID {}, mode proxy", pid)),
+            "{out}"
+        );
+        let (code, out, err) = run_cmd(dir, &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(
+            out.contains(&format!("singctl: instance PID {}, mode proxy", pid)),
+            "{out}"
+        );
+        assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
+    } else {
+        assert_eq!(code, 1);
+        assert!(err.contains("protocol engine unavailable"), "{err}");
+        let (code, out, err) = run_cmd(dir, &[]);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains(&format!("singctl: instance PID {}, mode off", pid)));
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["pid"], pid);
+        assert_eq!(st["mode"], "off");
+    }
 
     // --stop without --yes on non-TTY cancels; --yes stops cleanly.
     let (code, out, _err) = clean_cmd(dir, &["--stop"])
@@ -823,7 +914,7 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
         .unwrap();
     assert_eq!(code, 0);
     assert_eq!(out.trim(), "cancelled");
-    assert_eq!(ctl(&dir, "STATUS", None).0, 0);
+    assert_eq!(ctl(dir, "STATUS", None).0, 0);
     let out_log = proc.out();
     let err_log = proc.err();
     proc.stop();
@@ -854,8 +945,13 @@ fn foreground_service_all_control_verbs_subscriptions_and_persistence() {
         ],
     );
     let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["mode"], "off");
-    assert!(proc2.err().contains("protocol engine unavailable"));
+    if cfg!(feature = "engine") {
+        assert_eq!(st["mode"], "proxy");
+        assert!(!proc2.err().contains("protocol engine unavailable"));
+    } else {
+        assert_eq!(st["mode"], "off");
+        assert!(proc2.err().contains("protocol engine unavailable"));
+    }
     // Persisted manual selection state is restored (auto from last select).
     let g: Value = serde_json::from_str(&ctl_ok(dir, "PROXY-GROUP", None)).unwrap();
     assert_eq!(g["auto"], true);
@@ -1333,10 +1429,7 @@ fn update_gui_ctl_dispatch_and_env_flag_precedence() {
     let _ = out;
     // ctl passes an argument containing spaces intact.
     let rule = r#"{"action":"block","domain":"x.example"}"#;
-    assert_eq!(
-        ctl_ok(dir, "FIREWALL-ADD", Some(rule)).starts_with('{'),
-        true
-    );
+    assert!(ctl_ok(dir, "FIREWALL-ADD", Some(rule)).starts_with('{'));
     proc.stop();
 }
 
@@ -1352,25 +1445,25 @@ fn logs_attach_no_save_and_clash_api_toggle() {
     // --headless --logs streams logs to stdout and keeps log path empty.
     let out_path = dir.join("stream-out.log");
     let err_path = dir.join("stream-err.log");
-    let child = clean_cmd(
-        dir,
-        &[
-            "--headless",
-            "--proxy",
-            "--logs",
-            "--key",
-            L1,
-            "--port",
-            &port_s,
-            "--clash-api",
-            &clash_addr,
-        ],
-    )
-    .stdin(Stdio::null())
-    .stdout(Stdio::from(fs::File::create(&out_path).unwrap()))
-    .stderr(Stdio::from(fs::File::create(&err_path).unwrap()))
-    .spawn()
-    .unwrap();
+    let mut log_args: Vec<&str> = vec![
+        "--headless",
+        "--logs",
+        "--key",
+        L1,
+        "--port",
+        &port_s,
+        "--clash-api",
+        &clash_addr,
+    ];
+    if !cfg!(feature = "engine") {
+        log_args.insert(1, "--proxy");
+    }
+    let child = clean_cmd(dir, &log_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(fs::File::create(&out_path).unwrap()))
+        .stderr(Stdio::from(fs::File::create(&err_path).unwrap()))
+        .spawn()
+        .unwrap();
     let mut proc = FgProcess {
         child,
         out_path: out_path.clone(),
@@ -1385,12 +1478,17 @@ fn logs_attach_no_save_and_clash_api_toggle() {
     assert_eq!(inst["log_path"], "");
     let streamed = proc.out();
     assert!(streamed.contains("service state initialized"), "{streamed}");
-    assert!(proc.err().contains("protocol engine unavailable"));
+    if cfg!(feature = "engine") {
+        assert!(!proc.err().contains("protocol engine unavailable"));
+    } else {
+        assert!(proc.err().contains("protocol engine unavailable"));
+    }
     proc.stop();
 
     // --attach tails the log and detaches on SIGINT without stopping service.
-    let proc2 = FgProcess::start(
-        dir,
+    let proc_args: &[&str] = if cfg!(feature = "engine") {
+        &["--headless", "--port", &port_s, "--clash-api", &clash_addr]
+    } else {
         &[
             "--headless",
             "--proxy",
@@ -1398,8 +1496,9 @@ fn logs_attach_no_save_and_clash_api_toggle() {
             &port_s,
             "--clash-api",
             &clash_addr,
-        ],
-    );
+        ]
+    };
+    let proc2 = FgProcess::start(dir, proc_args);
     let attach_out = dir.join("attach-out.log");
     let attach = clean_cmd(dir, &["--attach"])
         .stdin(Stdio::null())
@@ -1423,39 +1522,29 @@ fn logs_attach_no_save_and_clash_api_toggle() {
     }
     let status = attach.wait().unwrap();
     assert!(status.success(), "attach exit: {status:?}");
-    assert_eq!(ctl(&dir, "STATUS", None).0, 0);
+    assert_eq!(ctl(dir, "STATUS", None).0, 0);
     proc2.stop();
 
     // --no-save loads the key in memory but leaves profile.txt untouched.
     let before = fs::read_to_string(dir.join("profile.txt")).unwrap();
-    let proc3 = FgProcess::start(
-        dir,
-        &[
-            "--headless",
-            "--proxy",
-            "--no-save",
-            "--key",
-            L2,
-            "--port",
-            &port_s,
-            "--clash-api",
-            &clash_addr,
-        ],
-    );
+    let mut proc3_args: Vec<&str> = vec![
+        "--headless",
+        "--no-save",
+        "--key",
+        L2,
+        "--port",
+        &port_s,
+        "--clash-api",
+        &clash_addr,
+    ];
+    if !cfg!(feature = "engine") {
+        proc3_args.insert(1, "--proxy");
+    }
+    let proc3 = FgProcess::start(dir, &proc3_args);
     assert_eq!(ctl_ok(dir, "KEYS-GET", None), L2);
     assert_eq!(fs::read_to_string(dir.join("profile.txt")).unwrap(), before);
     proc3.stop();
-    let proc4 = FgProcess::start(
-        dir,
-        &[
-            "--headless",
-            "--proxy",
-            "--port",
-            &port_s,
-            "--clash-api",
-            &clash_addr,
-        ],
-    );
+    let proc4 = FgProcess::start(dir, proc_args);
     assert_eq!(ctl_ok(dir, "KEYS-GET", None), before.trim());
 
     // Disable Clash API live, check API-disabled connection/traffic/group
@@ -1489,7 +1578,12 @@ fn logs_attach_no_save_and_clash_api_toggle() {
     proc4.stop();
 
     // Disabling Clash API at startup persists across restart (settings.json).
-    let proc5 = FgProcess::start(dir, &["--headless", "--proxy", "--port", &port_s]);
+    let proc5_args: &[&str] = if cfg!(feature = "engine") {
+        &["--headless", "--port", &port_s]
+    } else {
+        &["--headless", "--proxy", "--port", &port_s]
+    };
+    let proc5 = FgProcess::start(dir, proc5_args);
     let s: Value = serde_json::from_str(&ctl_ok(dir, "SETTINGS-GET", None)).unwrap();
     // Last run re-enabled Clash, so this restart is enabled again; the
     // explicit --clash-api omission still uses persisted settings.
@@ -1633,13 +1727,24 @@ fn ui_launch_dispatch_packaging_template_and_cli_symlink_behavior() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no running singctl instance found"));
-    // Explicit update subcommand still works with the Finder marker set.
+    // Explicit update subcommand still works with the Finder marker set when
+    // the updater is linked, and fails closed with an explicit build error
+    // when it is not.
     let out = clean_cmd(dir, &["update", "--help"])
         .env("SINGCTL_GUI_LAUNCH", "1")
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("singctl update check"));
+    if cfg!(feature = "update") {
+        assert_eq!(out.status.code(), Some(0));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("singctl update check"));
+    } else {
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("update is unavailable"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
@@ -1686,7 +1791,7 @@ fn gui_finder_preview_have_no_service_file_or_setting_effects() {
             .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
             .collect();
         assert!(leftovers.is_empty(), "preview left files: {leftovers:?}");
-        assert!(ctl(&dir, "STATUS", None).0 != 0);
+        assert!(ctl(dir, "STATUS", None).0 != 0);
     }
 }
 
@@ -1748,6 +1853,15 @@ fn on_demand_daemon_without_mode_never_applies_persisted_proxy_or_autostart() {
 fn update_consent_safe_errors_never_install_or_leak() {
     let tmp = TempDir::new("updconsent");
     let dir = tmp.path();
+    if !cfg!(feature = "update") {
+        let (code, _out, err) = run_cmd(
+            dir,
+            &["update", "install", "--confirm", "deadbeef", "--json"],
+        );
+        assert_ne!(code, 0);
+        assert!(err.contains("update is unavailable"), "{err}");
+        return;
+    }
     let (code, out, err) = run_cmd(
         dir,
         &["update", "install", "--confirm", "deadbeef", "--json"],
@@ -1824,19 +1938,19 @@ fn scheduled_auto_update_check_is_silent_in_cli_and_logs() {
     let clash_addr = format!("127.0.0.1:{}", clash);
     let out_path = dir.join("silent-out.log");
     let err_path = dir.join("silent-err.log");
-    let mut cmd = clean_cmd(
-        dir,
-        &[
-            "--headless",
-            "--proxy",
-            "--key",
-            L1,
-            "--port",
-            &port_s,
-            "--clash-api",
-            &clash_addr,
-        ],
-    );
+    let mut auto_args: Vec<&str> = vec![
+        "--headless",
+        "--key",
+        L1,
+        "--port",
+        &port_s,
+        "--clash-api",
+        &clash_addr,
+    ];
+    if !cfg!(feature = "engine") {
+        auto_args.insert(1, "--proxy");
+    }
+    let mut cmd = clean_cmd(dir, &auto_args);
     cmd.env_remove("SINGCTL_DISABLE_UPDATE_CHECK");
     let child = cmd
         .stdin(Stdio::null())
@@ -1876,7 +1990,7 @@ fn scheduled_auto_update_check_is_silent_in_cli_and_logs() {
 }
 
 #[test]
-fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
+fn engine_and_update_restart_mode_contract() {
     let tmp = TempDir::new("updrestart");
     let dir = tmp.path();
     let socks = free_socks_port();
@@ -1884,8 +1998,9 @@ fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
     let clash = free_clash_port(socks);
     let clash_addr = format!("127.0.0.1:{}", clash);
 
-    // Explicit proxy daemon request fails closed without engine: daemon comes
-    // up in off mode with an unmistakable error and never claims proxy state.
+    // Explicit proxy daemon request: with the engine linked it starts proxy
+    // listeners; without the engine it fails closed off with an unmistakable
+    // error and never claims proxy state.
     let (code, _, err) = run_cmd(
         dir,
         &[
@@ -1901,20 +2016,40 @@ fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
     );
     assert_eq!(code, 0, "{err}");
     let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
-    assert_eq!(st["mode"], "off");
     assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
-    assert!(
-        st["warning"]
-            .as_str()
-            .unwrap_or("")
-            .contains("protocol engine unavailable"),
-        "{st}"
-    );
-    assert!(ctl_err(dir, "MODE", Some("proxy")).contains("protocol engine unavailable"));
+    if cfg!(feature = "engine") {
+        assert_eq!(st["mode"], "proxy");
+        assert!(
+            !st["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protocol engine unavailable"),
+            "{st}"
+        );
+        assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "off");
+        assert_eq!(ctl_ok(dir, "MODE", Some("proxy")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "proxy");
+        // The running proxy listener is reachable on loopback.
+        let probe = std::net::TcpStream::connect(("127.0.0.1", socks));
+        assert!(probe.is_ok(), "proxy SOCKS listener not reachable");
+    } else {
+        assert_eq!(st["mode"], "off");
+        assert!(
+            st["warning"]
+                .as_str()
+                .unwrap_or("")
+                .contains("protocol engine unavailable"),
+            "{st}"
+        );
+        assert!(ctl_err(dir, "MODE", Some("proxy")).contains("protocol engine unavailable"));
+        let log = fs::read_to_string(dir.join("singbox.log")).unwrap_or_default();
+        assert!(log.contains("protocol engine unavailable"), "{log}");
+    }
     let guard1 = DaemonGuard::from_status(dir, &st);
     let pid1 = st["pid"].as_i64().unwrap() as i32;
-    let log = fs::read_to_string(dir.join("singbox.log")).unwrap_or_default();
-    assert!(log.contains("protocol engine unavailable"), "{log}");
     let (code, _, _) = run_cmd(dir, &["--stop", "--yes"]);
     assert_eq!(code, 0);
     assert!(wait_pid_dead_or_zombie(pid1, Duration::from_secs(5)));
@@ -1922,11 +2057,12 @@ fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
     // Stopped service remains stopped until explicitly started.
     assert!(!dir.join("control.sock").exists());
     assert!(!dir.join("instance.json").exists());
-    assert!(ctl(&dir, "STATUS", None).0 != 0);
+    assert!(ctl(dir, "STATUS", None).0 != 0);
 
     // Simulated update restart (`--daemon` without mode flags) starts off
-    // with version present and no forced connection; explicit MODE still
-    // fails closed for proxy.
+    // with version present and no forced connection; the updater's explicit
+    // MODE request restores the previous proxy mode when the engine is linked
+    // and fails closed without it. The stopped service stays stopped.
     let (code, _, err) = run_cmd(
         dir,
         &["--daemon", "--port", &port_s, "--clash-api", &clash_addr],
@@ -1935,7 +2071,15 @@ fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
     let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
     assert_eq!(st["mode"], "off");
     assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
-    assert!(ctl_err(dir, "MODE", Some("proxy")).contains("protocol engine unavailable"));
+    if cfg!(feature = "engine") {
+        assert_eq!(ctl_ok(dir, "MODE", Some("proxy")), "OK");
+        let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+        assert_eq!(st["mode"], "proxy");
+        assert!(ctl_err(dir, "MODE", Some("vpn")).contains("VPN (TUN) mode is not available"));
+        assert_eq!(ctl_ok(dir, "MODE", Some("off")), "OK");
+    } else {
+        assert!(ctl_err(dir, "MODE", Some("proxy")).contains("protocol engine unavailable"));
+    }
     let guard2 = DaemonGuard::from_status(dir, &st);
     let pid2 = st["pid"].as_i64().unwrap() as i32;
     let (code, _, _) = run_cmd(dir, &["--stop", "--yes"]);
@@ -1965,4 +2109,68 @@ fn engine_missing_fails_closed_and_update_restart_keeps_off_and_empty_states() {
     assert_eq!(code, 0);
     assert!(wait_pid_dead_or_zombie(pid3, Duration::from_secs(5)));
     guard3.stop();
+}
+#[cfg(feature = "engine")]
+#[test]
+fn normal_service_launch_applies_autostart_proxy_and_update_mode_restore() {
+    let tmp = TempDir::new("normalautostart");
+    let dir = tmp.path();
+    fs::write(dir.join("profile.txt"), L1).unwrap();
+    fs::set_permissions(dir.join("profile.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    let socks = free_socks_port();
+    let clash = free_clash_port(socks);
+    let clash_addr = format!("127.0.0.1:{}", clash);
+    let settings = serde_json::json!({
+        "SocksPort": socks,
+        "ClashEnabled": true,
+        "ClashAddr": clash_addr,
+        "URLTestURL": "",
+        "URLTestInterval": "5m",
+        "URLTestTolerance": 50,
+        "SaveProfile": true,
+        "AutostartMode": "proxy"
+    });
+    fs::write(
+        dir.join("settings.json"),
+        serde_json::to_vec_pretty(&settings).unwrap(),
+    )
+    .unwrap();
+    fs::write(dir.join("autostart-mode.txt"), b"proxy").unwrap();
+    for f in ["settings.json", "autostart-mode.txt"] {
+        fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let port_s = socks.to_string();
+
+    // A normal service launch (not the GUI/update on-demand `--daemon` path)
+    // applies persisted autostart=proxy with the real engine.
+    let proc = FgProcess::start(
+        dir,
+        &["--headless", "--port", &port_s, "--clash-api", &clash_addr],
+    );
+    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+    assert_eq!(st["mode"], "proxy", "{st}");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", socks)).is_ok());
+    proc.stop();
+
+    // Update restart starts `--daemon` off (no forced connection) and the
+    // updater's explicit MODE restores the previous proxy mode; version is
+    // reported for the updater's verification.
+    let (code, _, err) = run_cmd(
+        dir,
+        &["--daemon", "--port", &port_s, "--clash-api", &clash_addr],
+    );
+    assert_eq!(code, 0, "{err}");
+    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+    assert_eq!(st["mode"], "off");
+    assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
+    let guard = DaemonGuard::from_status(dir, &st);
+    let pid = st["pid"].as_i64().unwrap() as i32;
+    assert_eq!(ctl_ok(dir, "MODE", Some("proxy")), "OK");
+    let st: Value = serde_json::from_str(&ctl_ok(dir, "STATUS", None)).unwrap();
+    assert_eq!(st["mode"], "proxy");
+    assert!(std::net::TcpStream::connect(("127.0.0.1", socks)).is_ok());
+    let (code, _, _) = run_cmd(dir, &["--stop", "--yes"]);
+    assert_eq!(code, 0);
+    assert!(wait_pid_dead_or_zombie(pid, Duration::from_secs(5)));
+    guard.stop();
 }

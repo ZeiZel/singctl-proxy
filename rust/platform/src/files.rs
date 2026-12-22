@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -12,39 +12,93 @@ pub const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn ensure_private_dir(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "platform: refusing symlinked state directory {}",
-                path.display()
-            ));
+pub fn euid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+/// Reject any existing symlink component in an absolute path, including the
+/// final component. Relative paths are resolved against the current directory
+/// only for this check; callers that create files still use the original path.
+pub fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("platform: current_dir: {e}"))?
+            .join(path)
+    };
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir => {
+                cur.push(Path::new("/"));
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(format!(
+                                "platform: refusing symlinked path component {}",
+                                cur.display()
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        // Missing components below this point do not exist.
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(format!("platform: stat {}: {e}", cur.display()));
+                    }
+                }
+            }
+            Component::Prefix(_) => {}
         }
-        if !meta.is_dir() {
-            return Err(format!(
-                "platform: state path {} is not a directory",
-                path.display()
-            ));
-        }
-        return Ok(());
     }
-    fs::create_dir_all(path)
-        .map_err(|e| format!("platform: create state directory {}: {e}", path.display()))?;
-    // create_dir_all follows existing parent symlinks; verify the final path.
-    let meta = fs::symlink_metadata(path)
-        .map_err(|e| format!("platform: stat state directory {}: {e}", path.display()))?;
-    if !meta.is_dir() {
-        return Err(format!(
-            "platform: state path {} is not a directory",
-            path.display()
-        ));
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(DIR_MODE))
-        .map_err(|e| format!("platform: chmod state directory {}: {e}", path.display()))?;
     Ok(())
 }
 
+pub fn require_owner_uid(path: &Path, uid: u32) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("platform: stat {}: {e}", path.display()))?;
+    if meta.uid() != uid {
+        return Err(format!(
+            "platform: refusing {} owned by uid {} (expected uid {})",
+            path.display(),
+            meta.uid(),
+            uid
+        ));
+    }
+    Ok(())
+}
+
+/// Non-root processes must own the state files/directories they use. Root is
+/// allowed to operate on a user-owned config dir (root daemon with user state)
+/// unless a caller explicitly requires strict ownership.
+fn reject_wrong_owner(path: &Path, meta: &fs::Metadata) -> Result<(), String> {
+    let me = euid();
+    if me != 0 && meta.uid() != me {
+        return Err(format!(
+            "platform: refusing {} owned by uid {} (expected uid {})",
+            path.display(),
+            meta.uid(),
+            me
+        ));
+    }
+    Ok(())
+}
+
+pub fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    ensure_dir(path, DIR_MODE)
+}
+
 pub fn ensure_dir(path: &Path, mode: u32) -> Result<(), String> {
+    reject_symlink_ancestors(path)?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -58,10 +112,23 @@ pub fn ensure_dir(path: &Path, mode: u32) -> Result<(), String> {
                 path.display()
             ));
         }
+        reject_wrong_owner(path, &meta)?;
         return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        reject_symlink_ancestors(parent)?;
     }
     fs::create_dir_all(path)
         .map_err(|e| format!("platform: create directory {}: {e}", path.display()))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("platform: stat directory {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "platform: {} is not a regular directory",
+            path.display()
+        ));
+    }
+    reject_wrong_owner(path, &meta)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|e| format!("platform: chmod directory {}: {e}", path.display()))?;
     Ok(())
@@ -98,6 +165,7 @@ pub fn check_no_symlink_leaf(path: &Path) -> Result<(), String> {
 }
 
 pub fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    reject_symlink_ancestors(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -119,6 +187,7 @@ pub fn read_limited(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
                     max
                 ));
             }
+            reject_wrong_owner(path, &meta)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("platform: stat {}: {e}", path.display())),
@@ -146,9 +215,24 @@ pub fn atomic_write(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("platform: {} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("platform: create directory {}: {e}", parent.display()))?;
+    reject_symlink_ancestors(parent)?;
+    if !parent.exists() {
+        ensure_dir(parent, 0o700)?;
+    }
+    reject_symlink_ancestors(parent)?;
+    let pmeta = fs::symlink_metadata(parent)
+        .map_err(|e| format!("platform: stat directory {}: {e}", parent.display()))?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        return Err(format!(
+            "platform: {} is not a regular directory",
+            parent.display()
+        ));
+    }
+    reject_wrong_owner(parent, &pmeta)?;
     check_no_symlink_leaf(path)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        reject_wrong_owner(path, &meta)?;
+    }
     let name = path
         .file_name()
         .and_then(OsStr::to_str)
@@ -202,8 +286,11 @@ pub fn write_public(path: &Path, data: &[u8]) -> Result<(), String> {
 }
 
 pub fn remove_if_exists(path: &Path) -> Result<(), String> {
+    reject_symlink_ancestors(path)?;
+    check_no_symlink_leaf(path)?;
     match fs::symlink_metadata(path) {
         Ok(meta) => {
+            reject_wrong_owner(path, &meta)?;
             if meta.is_dir() {
                 return Err(format!(
                     "platform: refusing to remove directory as file {}",
@@ -218,8 +305,10 @@ pub fn remove_if_exists(path: &Path) -> Result<(), String> {
 }
 
 pub fn temp_sibling(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
-    fs::create_dir_all(parent)
-        .map_err(|e| format!("platform: create directory {}: {e}", parent.display()))?;
+    reject_symlink_ancestors(parent)?;
+    if !parent.exists() {
+        ensure_dir(parent, 0o700)?;
+    }
     for _ in 0..32 {
         let p = parent.join(format!(
             "{}{}.{}",

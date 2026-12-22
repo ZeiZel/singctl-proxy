@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -166,8 +167,8 @@ pub enum UiAction {
     SettingsApply,
     SettingsRevert,
     UpdateCheckManual,
-    UpdateDialogFocus(UpdateFocus),
     UpdateInstall,
+    UpdateCancel,
     UpdateLater,
     UpdateSkip,
     UpdateCopyUrl,
@@ -221,6 +222,7 @@ pub struct AppCore {
     last_tray_mode: Option<(bool, String)>,
     last_update_offer_token: Option<String>,
     quit_after_stop: bool,
+    update_cancel_flag: Option<Arc<AtomicBool>>,
     pub keys_scroll: UniformListScrollHandle,
     pub proxies_scroll: UniformListScrollHandle,
     pub connections_scroll: UniformListScrollHandle,
@@ -340,6 +342,7 @@ impl AppCore {
             last_tray_mode: None,
             last_update_offer_token: None,
             quit_after_stop: false,
+            update_cancel_flag: None,
             keys_scroll: UniformListScrollHandle::new(),
             proxies_scroll: UniformListScrollHandle::new(),
             connections_scroll: UniformListScrollHandle::new(),
@@ -949,15 +952,13 @@ impl AppCore {
                     self.send_prepared(req, cx);
                 }
             }
-            UiAction::UpdateDialogFocus(focus) => {
-                if let Some(Dialog::Update(dialog)) = &mut self.state.dialog {
-                    dialog.focus = focus;
-                }
-            }
             UiAction::UpdateInstall => {
                 if let Some(req) = self.state.update_dialog_install_request() {
-                    self.send_prepared(req, cx);
+                    self.send_model_request(req, cx);
                 }
+            }
+            UiAction::UpdateCancel => {
+                self.request_update_cancel(cx);
             }
             UiAction::UpdateLater => {
                 let req = self.state.update_dialog_defer_request();
@@ -1022,6 +1023,14 @@ impl AppCore {
         } else if !had_dialog && self.state.dialog.is_none() && !preserve_invoker_for_async_check {
             self.focus_before_dialog = None;
         }
+        if matches!(
+            self.state.update_dialog().map(|d| &d.phase),
+            Some(UpdatePhase::Installing)
+        ) {
+            // Keep keyboard focus on the modal root so Enter/Esc target the
+            // contextual Cancel control even after the previous button unmounts.
+            window.focus(&self.focus_root, cx);
+        }
         self.dialog_was_open = self.state.dialog.is_some();
         cx.notify();
     }
@@ -1084,16 +1093,21 @@ impl AppCore {
 
     fn activate_dialog_focused(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.state.dialog.clone() {
-            Some(Dialog::Update(dialog)) => {
-                if matches!(
-                    dialog.phase,
-                    UpdatePhase::Installed(_) | UpdatePhase::InstalledNotRestarted(_)
-                ) {
-                    self.state.close_dialog();
-                } else if let Some(req) = self.state.update_dialog_activate_focus() {
-                    self.send_prepared(req, cx);
+            Some(Dialog::Update(dialog)) => match dialog.phase {
+                UpdatePhase::Installing => {
+                    if matches!(dialog.focus, UpdateFocus::Cancel) {
+                        let _ = self.request_update_cancel(cx);
+                    }
                 }
-            }
+                UpdatePhase::Installed(_) | UpdatePhase::InstalledNotRestarted(_) => {
+                    self.state.close_dialog();
+                }
+                _ => {
+                    if let Some(req) = self.state.update_dialog_activate_focus() {
+                        self.send_model_request(req, cx);
+                    }
+                }
+            },
             Some(Dialog::Confirm(_)) => {
                 if let Some(req) = self.state.confirm_dialog_focused_accept() {
                     self.send_prepared(req, cx);
@@ -1130,6 +1144,13 @@ impl AppCore {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.update_dialog().map(|d| &d.phase),
+            Some(UpdatePhase::Installing)
+        ) {
+            let _ = self.request_update_cancel(cx);
+            return;
+        }
         if self.state.dialog.is_some() {
             let req = self.state.dismiss_dialog_with_escape();
             if let Some(req) = req {
@@ -1244,6 +1265,11 @@ impl AppCore {
 
     fn tick(&mut self, cx: &mut Context<Self>) -> Option<FocusTarget> {
         let now_ms = now_ms();
+        // Progress callbacks only push bounded events into a small queue; the
+        // GPUI thread drains them without waiting on the updater worker.
+        for event in self.pool.drain_update_progress() {
+            self.state.apply_update_progress(event);
+        }
         let responses = self.pool.drain();
         let mut follow_ups = Vec::new();
         let mut logs_updated = false;
@@ -1269,6 +1295,9 @@ impl AppCore {
         }
         for follow in follow_ups {
             self.dispatch_follow(follow, cx);
+        }
+        for event in self.pool.drain_update_progress() {
+            self.state.apply_update_progress(event);
         }
         if self.state.promote_queued_update_dialog() {
             // New consent dialog replaced no modal (dialog was None); tick's
@@ -1410,6 +1439,26 @@ impl AppCore {
             self.state.update_dialog().map(|d| &d.phase),
             Some(UpdatePhase::Installing)
         )
+    }
+
+    fn send_model_request(&mut self, request: Request, cx: &mut Context<Self>) {
+        if let Request::UpdateInstall(token) = &request {
+            let flag = Arc::new(AtomicBool::new(false));
+            self.pool.register_update_cancel(token, flag.clone());
+            self.update_cancel_flag = Some(flag);
+        }
+        self.send_prepared(request, cx);
+    }
+
+    fn request_update_cancel(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.request_update_cancel() {
+            return false;
+        }
+        if let Some(flag) = &self.update_cancel_flag {
+            flag.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+        true
     }
 
     fn refresh_menus(&self, cx: &mut Context<Self>) {

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::types::{Application, ConnectionRow, ProcInfo, ProxiedApp};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, KeyDownEvent, Render,
-    Rgba, SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba,
-    size, uniform_list,
+    Rgba, SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, relative, rgb,
+    rgba, size, uniform_list,
 };
 
 use crate::gpui_app::{AppCore, AppsTab, AreaKey, InputKey, KeysTab, UiAction};
@@ -3995,7 +3995,7 @@ impl AppCore {
             panel = panel.child(
                 div()
                     .id("update-notes")
-                    .max_h(px(130.))
+                    .max_h(px(96.))
                     .overflow_y_scroll()
                     .text_size(px(12.5))
                     .text_color(theme.text())
@@ -4050,15 +4050,7 @@ impl AppCore {
         );
         match &dialog.phase {
             UpdatePhase::Consent => {
-                let mut buttons = div().flex().items_center().gap_2();
-                let focus_style = |selected: bool, theme: Theme| {
-                    if selected {
-                        theme.accent()
-                    } else {
-                        theme.border()
-                    }
-                };
-                let install = action_button(
+                let mut install = action_button(
                     "update-install",
                     "Обновить и перезапустить",
                     UiAction::UpdateInstall,
@@ -4066,13 +4058,12 @@ impl AppCore {
                     false,
                     theme,
                     cx,
-                );
-                let install = if dialog.focus == UpdateFocus::Install {
-                    install.border_color(theme.accent()).border_2()
-                } else {
-                    install
-                };
-                let later = action_button(
+                )
+                .w_full();
+                if dialog.focus == UpdateFocus::Install {
+                    install = install.border_color(theme.accent()).border_2();
+                }
+                let mut later = action_button(
                     "update-later",
                     "Позже",
                     UiAction::UpdateLater,
@@ -4080,13 +4071,12 @@ impl AppCore {
                     false,
                     theme,
                     cx,
-                );
-                let later = if dialog.focus == UpdateFocus::Later {
-                    later.border_color(theme.accent()).border_2()
-                } else {
-                    later
-                };
-                let skip = action_button(
+                )
+                .flex_1();
+                if dialog.focus == UpdateFocus::Later {
+                    later = later.border_color(theme.accent()).border_2();
+                }
+                let mut skip = action_button(
                     "update-skip",
                     "Пропустить версию",
                     UiAction::UpdateSkip,
@@ -4094,45 +4084,135 @@ impl AppCore {
                     false,
                     theme,
                     cx,
-                );
-                let skip = if dialog.focus == UpdateFocus::Skip {
-                    skip.border_color(theme.accent()).border_2()
-                } else {
-                    skip
-                };
-                let _ = focus_style;
-                buttons = buttons.child(install).child(later).child(skip);
-                panel = panel.child(buttons).child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(theme.text_secondary())
-                        .child("Esc или закрытие отложат предложение на 24 часа. Enter подтверждает выбранную кнопку; безопасный фокус — «Позже»."),
-                );
+                )
+                .flex_1();
+                if dialog.focus == UpdateFocus::Skip {
+                    skip = skip.border_color(theme.accent()).border_2();
+                }
+                // Compact 400 px layout: primary action gets its own row;
+                // secondary choices share the second row.
+                panel = panel
+                    .child(div().flex().w_full().child(install))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .w_full()
+                            .child(later)
+                            .child(skip),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme.text_secondary())
+                            .child("Esc или «×» отложат предложение на 24 часа. Enter подтверждает выбранную кнопку; безопасный фокус — «Позже»."),
+                    );
             }
             UpdatePhase::Installing => {
-                panel = panel.child(
+                let stage = dialog.progress.stage;
+                let cancel_available = stage.cancel_allowed() && !dialog.cancel_requested;
+                let cancel_label = if dialog.cancel_requested {
+                    if stage.cancel_allowed() {
+                        "Отмена…"
+                    } else {
+                        "Отмена недоступна"
+                    }
+                } else if stage.cancel_allowed() {
+                    "Отменить установку"
+                } else {
+                    "Отмена недоступна"
+                };
+                let mut progress_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .w_full()
+                    .p(px(10.))
+                    .rounded(px(5.))
+                    .bg(theme.soft());
+                progress_box = progress_box.child(
                     div()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .p(px(10.))
-                        .rounded(px(5.))
-                        .bg(theme.soft())
-                        .text_size(px(12.5))
-                        .text_color(theme.text())
-                        .child("Идёт загрузка, проверка подписи и установка…")
-                        .child(div().flex_1())
-                        .child(action_button(
-                            "update-installing-focus",
-                            "Ожидайте",
-                            UiAction::UpdateDialogFocus(UpdateFocus::Later),
-                            ButtonKind::Ghost,
-                            true,
-                            theme,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.text())
+                                .child(stage.label_ru()),
+                        )
+                        .when_some(dialog.progress.progress_text_ru(), |el, text| {
+                            el.child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_size(px(11.))
+                                    .text_color(theme.text_secondary())
+                                    .child(text),
+                            )
+                        }),
                 );
-                panel = panel.child(div().text_size(px(11.5)).text_color(theme.text_secondary()).child("Не закрывайте окно до завершения. Отмена возможна только до замены файлов средствами службы обновления."));
+                if let Some(fraction) = dialog.progress.fraction() {
+                    let fraction = fraction.clamp(0.0, 1.0);
+                    progress_box = progress_box.child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded(px(3.))
+                            .overflow_hidden()
+                            .bg(theme.border().opacity(0.7))
+                            .child(
+                                div()
+                                    .h(px(6.))
+                                    .w(relative(fraction))
+                                    .rounded(px(3.))
+                                    .bg(theme.accent()),
+                            ),
+                    );
+                } else if matches!(stage, UpdateStage::Downloading) {
+                    progress_box = progress_box.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(theme.text_secondary())
+                            .child("Ожидаем данные о размере загрузки…"),
+                    );
+                }
+                panel = panel.child(progress_box);
+                let mut cancel = action_button(
+                    "update-cancel",
+                    cancel_label,
+                    UiAction::UpdateCancel,
+                    ButtonKind::Secondary,
+                    !cancel_available,
+                    theme,
+                    cx,
+                )
+                .w_full();
+                if dialog.focus == UpdateFocus::Cancel && cancel_available {
+                    cancel = cancel.border_color(theme.accent()).border_2();
+                }
+                panel = panel.child(div().w_full().child(cancel));
+                let status = if dialog.cancel_requested {
+                    if stage.cancel_allowed() {
+                        "Запрос отмены отправлен. Дождитесь ответа службы обновления."
+                    } else {
+                        "Отмена запоздала: замена уже началась, установка продолжится."
+                    }
+                } else if stage.cancel_allowed() {
+                    "Отмену можно запросить до начала замены файлов. Закрытие окна заблокировано до завершения операции."
+                } else {
+                    "Отмена недоступна: замена уже началась. Дождитесь проверки и перезапуска."
+                };
+                panel = panel.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme.text_secondary())
+                        .child(status),
+                );
             }
             UpdatePhase::Installed(message) => {
                 panel = panel.child(
@@ -4174,18 +4254,40 @@ impl AppCore {
                     cx,
                 ));
             }
-            UpdatePhase::Error(message) => {
+            UpdatePhase::Error(message) | UpdatePhase::Cancelled(message) => {
+                let cancelled = matches!(&dialog.phase, UpdatePhase::Cancelled(_));
+                let (bg, fg) = if cancelled {
+                    (theme.warning_soft(), theme.warning())
+                } else {
+                    (theme.error_soft(), theme.error())
+                };
                 panel = panel.child(
                     div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
                         .p(px(10.))
                         .rounded(px(5.))
-                        .bg(theme.error_soft())
-                        .text_color(theme.error())
-                        .text_size(px(12.5))
-                        .child(message.clone()),
+                        .bg(bg)
+                        .text_color(fg)
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(if cancelled {
+                                    "Установка отменена"
+                                } else {
+                                    "Ошибка установки"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .whitespace_normal()
+                                .child(message.clone()),
+                        ),
                 );
-                let mut buttons = div().flex().items_center().gap_2();
-                let retry = action_button(
+                let mut retry = action_button(
                     "update-retry",
                     "Повторить",
                     UiAction::UpdateInstall,
@@ -4193,13 +4295,12 @@ impl AppCore {
                     false,
                     theme,
                     cx,
-                );
-                let retry = if dialog.focus == UpdateFocus::Retry {
-                    retry.border_color(theme.accent()).border_2()
-                } else {
-                    retry
-                };
-                let later = action_button(
+                )
+                .flex_1();
+                if dialog.focus == UpdateFocus::Retry {
+                    retry = retry.border_color(theme.accent()).border_2();
+                }
+                let mut later = action_button(
                     "update-error-later",
                     "Позже",
                     UiAction::UpdateLater,
@@ -4207,14 +4308,20 @@ impl AppCore {
                     false,
                     theme,
                     cx,
+                )
+                .flex_1();
+                if dialog.focus == UpdateFocus::Later {
+                    later = later.border_color(theme.accent()).border_2();
+                }
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .w_full()
+                        .child(retry)
+                        .child(later),
                 );
-                let later = if dialog.focus == UpdateFocus::Later {
-                    later.border_color(theme.accent()).border_2()
-                } else {
-                    later
-                };
-                buttons = buttons.child(retry).child(later);
-                panel = panel.child(buttons);
             }
         }
         // Note: Esc/Enter/Tab are handled globally by AppCore.

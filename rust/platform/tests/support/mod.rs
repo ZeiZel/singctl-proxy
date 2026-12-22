@@ -32,6 +32,7 @@ impl TempDir {
                 Ok(()) => {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+                    let p = std::fs::canonicalize(&p).unwrap_or(p);
                     return Self { path: p };
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

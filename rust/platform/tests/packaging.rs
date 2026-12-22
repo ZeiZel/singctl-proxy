@@ -117,8 +117,8 @@ fn shell_packaging_scripts_install_uninstall_in_temp_root_only() {
     );
     assert!(err.contains("was modified"), "{err}");
     assert!(app_exe.exists() && link.exists() && manifest.exists());
-    // Reinstall then clean uninstall preserves profile.
-    run_script(
+    // Reinstall over modified managed content also refuses preserving edit.
+    let err = run_script_fail(
         "install-macos.sh",
         &[
             "--root",
@@ -127,6 +127,10 @@ fn shell_packaging_scripts_install_uninstall_in_temp_root_only() {
             src.to_str().unwrap(),
         ],
     );
+    assert!(err.contains("modified since install"), "{err}");
+    assert_eq!(std::fs::read(&app_exe).unwrap(), b"tampered");
+    // Restore exact installed bytes; clean uninstall preserves user profile.
+    std::fs::write(&app_exe, std::fs::read(&src).unwrap()).unwrap();
     run_script(
         "install-macos.sh",
         &["--root", root_m.to_str().unwrap(), "--uninstall"],
@@ -203,5 +207,236 @@ fn shell_packaging_scripts_install_uninstall_in_temp_root_only() {
             src.to_str().unwrap(),
         ],
     );
-    assert!(err.contains("refusing symlinked root"), "{err}");
+    assert!(err.contains("symlinked path component"), "{err}");
+}
+
+#[test]
+fn shell_packaging_scripts_reject_symlinked_parents_and_verify_extension_bundle() {
+    let tmp = support::TempDir::new("shell-pkg-safe");
+    let src = source_bin(&tmp);
+    // Syntax check both scripts.
+    for s in ["install-macos.sh", "install-linux.sh"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("packaging")
+            .join(s);
+        let out = Command::new("bash").arg("-n").arg(&path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "bash -n {s} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Symlinked .local parent refused before any copy and outside stays empty.
+    let root = tmp.join("root-sym");
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = tmp.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join(".local")).unwrap();
+    let err = run_script_fail(
+        "install-linux.sh",
+        &[
+            "--root",
+            root.to_str().unwrap(),
+            "--source",
+            src.to_str().unwrap(),
+        ],
+    );
+    assert!(err.contains("symlink"), "{err}");
+    assert!(outside.read_dir().unwrap().next().is_none());
+
+    // Optional prebuilt system extension bundle is staged and checksummed.
+    let root_m = tmp.join("root-ext");
+    std::fs::create_dir_all(&root_m).unwrap();
+    let cfg_m = root_m.join(".config/singctl");
+    std::fs::create_dir_all(&cfg_m).unwrap();
+    std::fs::write(cfg_m.join("profile.txt"), "ext-profile").unwrap();
+    let bundle = tmp.join("com.singctl.proxy.netext.systemextension");
+    std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+    let ext_exe = bundle.join("Contents/MacOS/singctl-netext");
+    std::fs::write(&ext_exe, b"synthetic-ext-bundled").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&ext_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        bundle.join("Contents/Info.plist"),
+        singctl_platform::neetext::netext_info_plist("1.18.0-dev.0", Some("TEAM123456")).unwrap(),
+    )
+    .unwrap();
+    run_script(
+        "install-macos.sh",
+        &[
+            "--root",
+            root_m.to_str().unwrap(),
+            "--source",
+            src.to_str().unwrap(),
+            "--extension-bundle",
+            bundle.to_str().unwrap(),
+        ],
+    );
+    let installed_ext = root_m
+        .join("Applications/Singctl.app/Contents/Library/SystemExtensions")
+        .join("com.singctl.proxy.netext.systemextension");
+    singctl_platform::neetext::verify_system_extension_bundle(&installed_ext).unwrap();
+    assert_eq!(
+        std::fs::read(installed_ext.join("Contents/MacOS/singctl-netext")).unwrap(),
+        b"synthetic-ext-bundled"
+    );
+    let manifest = std::fs::read_to_string(cfg_m.join("install-shell-manifest.tsv")).unwrap();
+    assert!(manifest.contains("extfile\t"), "{manifest}");
+
+    // Tampering with an embedded extension file blocks uninstall/upgrade.
+    std::fs::write(
+        installed_ext.join("Contents/MacOS/singctl-netext"),
+        b"tampered",
+    )
+    .unwrap();
+    let err = run_script_fail(
+        "install-macos.sh",
+        &["--root", root_m.to_str().unwrap(), "--uninstall"],
+    );
+    assert!(err.contains("modified since install"), "{err}");
+    assert!(installed_ext.exists());
+    std::fs::write(
+        installed_ext.join("Contents/MacOS/singctl-netext"),
+        b"synthetic-ext-bundled",
+    )
+    .unwrap();
+    run_script(
+        "install-macos.sh",
+        &["--root", root_m.to_str().unwrap(), "--uninstall"],
+    );
+    assert!(!root_m.join("Applications/Singctl.app").exists());
+    assert_eq!(
+        std::fs::read_to_string(cfg_m.join("profile.txt")).unwrap(),
+        "ext-profile"
+    );
+
+    // Invalid extension bundle (wrong principal) rejected before install.
+    let bad_bundle = tmp
+        .join("bad")
+        .join("com.singctl.proxy.netext.systemextension");
+    std::fs::create_dir_all(bad_bundle.join("Contents/MacOS")).unwrap();
+    let bad_exe = bad_bundle.join("Contents/MacOS/singctl-netext");
+    std::fs::write(&bad_exe, b"x").unwrap();
+    std::fs::set_permissions(&bad_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        bad_bundle.join("Contents/Info.plist"),
+        singctl_platform::neetext::netext_info_plist("1.18.0-dev.0", None)
+            .unwrap()
+            .replace("SingctlTransparentProxyProvider", "WrongPrincipal"),
+    )
+    .unwrap();
+    let root2 = tmp.join("root2");
+    std::fs::create_dir_all(&root2).unwrap();
+    let err = run_script_fail(
+        "install-macos.sh",
+        &[
+            "--root",
+            root2.to_str().unwrap(),
+            "--source",
+            src.to_str().unwrap(),
+            "--extension-bundle",
+            bad_bundle.to_str().unwrap(),
+        ],
+    );
+    assert!(err.contains("principal"), "{err}");
+}
+
+#[test]
+fn packaging_templates_validate_with_startup_verifiers_when_substituted() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging");
+    let bin = Path::new("/home/test user/.local/bin/singctl");
+    let config = Path::new("/home/test user/.config/singctl");
+    let mac_t =
+        std::fs::read_to_string(dir.join("macos/com.singctl.proxy.plist.template")).unwrap();
+    let mac = mac_t
+        .replace("__BIN__", &bin.to_string_lossy())
+        .replace("__CONFIG_DIR__", &config.to_string_lossy())
+        .replace("__LOG__", "/home/test user/.config/singctl/daemon.log");
+    singctl_platform::startup::verify_mac_launch_agent_content(&mac, bin, config).unwrap();
+    let linux_t =
+        std::fs::read_to_string(dir.join("linux/com.singctl.proxy.service.template")).unwrap();
+    let linux = linux_t
+        .replace("__BIN__", &format!("\"{}\"", bin.display()))
+        .replace("__CONFIG_DIR__", &format!("\"{}\"", config.display()));
+    singctl_platform::startup::verify_linux_unit_content(&linux, bin, config).unwrap();
+    let desktop_t = std::fs::read_to_string(dir.join("linux/singctl.desktop.template")).unwrap();
+    let desktop = desktop_t.replace("__BIN__", &format!("\"{}\"", bin.display()));
+    singctl_platform::installer::verify_linux_desktop_content(&desktop, bin).unwrap();
+    let info_t = std::fs::read_to_string(dir.join("macos/Info.plist.template")).unwrap();
+    let info = info_t.replace("__VERSION__", "1.18.0-dev.0");
+    let value = plist::Value::from_reader(std::io::Cursor::new(info.as_bytes())).unwrap();
+    let d = value.as_dictionary().unwrap();
+    assert_eq!(
+        d.get("CFBundleIdentifier").unwrap().as_string(),
+        Some("com.singctl.proxy")
+    );
+    assert!(
+        d.get("NSSystemExtensionUsageDescription")
+            .and_then(|v| v.as_string())
+            .is_some()
+    );
+    assert_eq!(
+        d.get("SingctlManaged").and_then(|v| v.as_boolean()),
+        Some(true)
+    );
+}
+
+#[test]
+fn stage_netext_bundle_script_builds_verifiable_unsigned_bundle() {
+    let tmp = support::TempDir::new("stage-netext");
+    let bin = tmp.join("singctl-netext");
+    std::fs::write(&bin, b"synthetic-netext-target").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dest = tmp.join("out");
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/macos/stage-netext-bundle.sh");
+    let out = Command::new("bash")
+        .arg(&script)
+        .args([
+            "--binary",
+            bin.to_str().unwrap(),
+            "--dest",
+            dest.to_str().unwrap(),
+            "--version",
+            "1.18.0-dev.0",
+            "--team-id",
+            "TEAM123456",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stage script failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bundle = dest.join("com.singctl.proxy.netext.systemextension");
+    let info = singctl_platform::neetext::verify_system_extension_bundle(&bundle).unwrap();
+    assert_eq!(info.short_version, "1.18.0-dev.0");
+    assert_eq!(
+        info.mach_service_name,
+        "TEAM123456.com.singctl.proxy.netext"
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("Contents/MacOS/singctl-netext")).unwrap(),
+        b"synthetic-netext-target"
+    );
+    assert!(dest.join("ProxyExtension.entitlements").exists());
+    // Wrong version/team rejected.
+    let out = Command::new("bash")
+        .arg(&script)
+        .args([
+            "--binary",
+            bin.to_str().unwrap(),
+            "--dest",
+            dest.to_str().unwrap(),
+            "--version",
+            "1.0.0",
+            "--team-id",
+            "bad team",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
 }

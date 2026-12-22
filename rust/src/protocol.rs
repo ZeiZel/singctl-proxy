@@ -80,7 +80,7 @@ pub fn split_links(raw: &str) -> Vec<String> {
             raw.len()
         };
         let tok = raw[start..end].trim();
-        let tok = tok.trim_end_matches(|c: char| matches!(c, ',' | ';' | '\r' | '\n' | '\t' | ' '));
+        let tok = tok.trim_end_matches([',', ';', '\r', '\n', '\t', ' ']);
         if !tok.is_empty() {
             out.push(tok.to_string());
         }
@@ -154,7 +154,7 @@ pub fn parse_manual_blob(raw: &str) -> Result<Vec<Profile>, String> {
         }
         if t.eq_ignore_ascii_case("[interface]") {
             flush_wg(&mut wg, &mut entries);
-            wg.extend(pending.drain(..));
+            wg.append(&mut pending);
             in_wg = true;
             wg.push(line.trim_end().to_string());
             continue;
@@ -298,7 +298,7 @@ fn fragment_of(u: &Url) -> String {
     }
 }
 
-fn q<'a>(u: &'a Url, key: &str) -> Option<String> {
+fn q(u: &Url, key: &str) -> Option<String> {
     u.query_pairs()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
@@ -306,10 +306,10 @@ fn q<'a>(u: &'a Url, key: &str) -> Option<String> {
 
 fn first_non_empty(vals: &[Option<String>]) -> String {
     for v in vals {
-        if let Some(s) = v {
-            if !s.is_empty() {
-                return s.clone();
-            }
+        if let Some(s) = v
+            && !s.is_empty()
+        {
+            return s.clone();
         }
     }
     String::new()
@@ -429,16 +429,16 @@ fn parse_vless(raw: &str) -> Result<Profile, String> {
         ) {
             return Err(format!("vless: mode={:?}: unsupported xhttp mode", mode));
         }
-        if let Some(extra) = q(&u, "extra") {
-            if !extra.is_empty() {
-                match serde_json::from_str::<Value>(&extra) {
-                    Ok(_) => {}
-                    Err(_) => {
-                        return Err(format!(
-                            "vless: extra={:?}: invalid xhttp extra (must be valid JSON)",
-                            extra
-                        ));
-                    }
+        if let Some(extra) = q(&u, "extra")
+            && !extra.is_empty()
+        {
+            match serde_json::from_str::<Value>(&extra) {
+                Ok(_) => {}
+                Err(_) => {
+                    return Err(format!(
+                        "vless: extra={:?}: invalid xhttp extra (must be valid JSON)",
+                        extra
+                    ));
                 }
             }
         }
@@ -479,10 +479,11 @@ fn parse_vmess(raw: &str) -> Result<Profile, String> {
         Ok(p) if p > 0 && p <= 65535 => {}
         _ => return Err(format!("vmess: port={:?}: invalid port", port)),
     }
-    if let Some(aid) = num_or_str(obj.get("aid")) {
-        if !aid.is_empty() && aid.parse::<i64>().is_err() {
-            return Err("vmess: aid: invalid vmess alterId (aid)".into());
-        }
+    if let Some(aid) = num_or_str(obj.get("aid"))
+        && !aid.is_empty()
+        && aid.parse::<i64>().is_err()
+    {
+        return Err("vmess: aid: invalid vmess alterId (aid)".into());
     }
     let mut transport = obj
         .get("net")
@@ -592,13 +593,14 @@ fn decode_b64_any(text: &str) -> Option<(Vec<u8>, usize)> {
     if compact.is_empty() {
         return None;
     }
-    let attempts: [(&dyn Fn(&str) -> Result<Vec<u8>, base64::DecodeError>, usize); 4] = [
-        (&|s| STANDARD.decode(s), 0),
-        (&|s| STANDARD_NO_PAD.decode(s), 1),
-        (&|s| URL_SAFE.decode(s), 2),
-        (&|s| URL_SAFE_NO_PAD.decode(s), 3),
+    type DecodeFn = fn(&str) -> Result<Vec<u8>, base64::DecodeError>;
+    let attempts: [DecodeFn; 4] = [
+        |s| STANDARD.decode(s),
+        |s| STANDARD_NO_PAD.decode(s),
+        |s| URL_SAFE.decode(s),
+        |s| URL_SAFE_NO_PAD.decode(s),
     ];
-    for (f, idx) in attempts {
+    for (idx, f) in attempts.into_iter().enumerate() {
         if let Ok(bytes) = f(&compact) {
             return Some((bytes, idx));
         }
@@ -632,19 +634,19 @@ fn parse_ss(raw: &str) -> Result<Profile, String> {
         } else {
             let raw_user = u.username().to_string();
             let userinfo = percent_decode(&raw_user).unwrap_or(raw_user);
-            if let Some((decoded, _)) = decode_b64_any(&userinfo) {
-                if let Ok(s) = String::from_utf8(decoded) {
-                    if let Some((m, p)) = cut_exactly_one_colon(&s) {
-                        method = m;
-                        password = p;
-                    }
-                }
+            if let Some((decoded, _)) = decode_b64_any(&userinfo)
+                && let Ok(s) = String::from_utf8(decoded)
+                && let Some((m, p)) = cut_exactly_one_colon(&s)
+            {
+                method = m;
+                password = p;
             }
-            if method.is_empty() && password.is_empty() {
-                if let Some((m, p)) = cut_exactly_one_colon(&userinfo) {
-                    method = m;
-                    password = p;
-                }
+            if method.is_empty()
+                && password.is_empty()
+                && let Some((m, p)) = cut_exactly_one_colon(&userinfo)
+            {
+                method = m;
+                password = p;
             }
         }
         host = match u.host() {

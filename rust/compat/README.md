@@ -1,14 +1,19 @@
 # v1.17.0 compatibility notes (service/CLI)
 
 `singctl.1` preserves the v1.17.0 man page flag documentation/roff structure/parity (all long flags
-remain documented) while updating the description/notes for the native Rust engine, GPUI GUI
-(no automatic service start on open/Finder/preview/relaunch; UI starts daemon on explicit actions),
-Finder `SINGCTL_GUI_LAUNCH=1` launch, on-demand `--daemon` off guard, update subcommands,
-`SINGCTL_CONFIG_DIR`, and the fail-closed limits of this QA checkpoint (unavailable engine, no TUN/VPN).
+remain documented) while updating the description/notes for the native Rust engine linked by
+default, GPUI GUI (no automatic service start on open/Finder/preview/relaunch; UI starts daemon on
+explicit actions), Finder `SINGCTL_GUI_LAUNCH=1` launch, on-demand `--daemon` off guard, update
+subcommands, `SINGCTL_CONFIG_DIR`, SOCKS5 UDP ASSOCIATE with DNS names forwarded through the tunnel,
+native in-process TUN/VPN mode (macOS/Linux; `tun-rs` + `netstack-smoltcp`), DNS interception,
+route transactions with egress bypass, network-change resets, and explicit fail-closed limits
+(unsupported protocol UDP fails with a specific error and no direct egress; VPN needs macOS root or
+Linux root/CAP_NET_ADMIN and real privileged acceptance remains a VM/manual gap).
 
-`engine_bridge_wired.rs` and `engine-reintegration.toml` preserve the real engine adapter and the
-small supplemental manifest change needed when `rust/engine` is ready again; the QA manifest has no
-engine dependency and fails closed with `ENGINE_UNAVAILABLE_MESSAGE`.
+The production adapter lives in `src/engine_bridge.rs` (`singctl_engine::connect` /
+`singctl_engine::connect_udp` plus engine network generation). A `--no-default-features` build
+(feature `engine` off) still fails closed with `ENGINE_UNAVAILABLE_MESSAGE`; no supplemental
+reintegration artifacts are needed.
 
 Formats implemented from v1.17.0 sources (synthetic tests live in `tests/`):
 

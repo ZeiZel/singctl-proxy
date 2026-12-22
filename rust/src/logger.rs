@@ -37,7 +37,7 @@ impl Logger {
             if let Some(parent) = p.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = rotate_log_if_large(p, MAX_LOG_BYTES);
+            rotate_log_if_large(p, MAX_LOG_BYTES);
             // Pre-create 0600 (log may include hosts but not secrets).
             if let Ok(f) = OpenOptions::new().create(true).append(true).open(p) {
                 drop(f);
@@ -79,10 +79,10 @@ impl Logger {
             println!("{}", line);
         }
         if let Some(path) = inner.path.clone() {
-            if inner.file.is_none() {
-                if let Ok(f) = OpenOptions::new().create(true).append(true).open(&path) {
-                    inner.file = Some(BufWriter::new(f));
-                }
+            if inner.file.is_none()
+                && let Ok(f) = OpenOptions::new().create(true).append(true).open(&path)
+            {
+                inner.file = Some(BufWriter::new(f));
             }
             if let Some(w) = inner.file.as_mut() {
                 let _ = writeln!(w, "{}", line);

@@ -15,7 +15,8 @@ name = "singctl"
 path = "src/main.rs"
 
 [features]
-default = ["ui", "platform", "update"]
+default = ["engine", "ui", "platform", "update"]
+engine = ["dep:singctl-engine"]
 ui = ["dep:singctl-ui"]
 update = ["dep:singctl-update"]
 platform = ["dep:singctl-platform"]
@@ -23,8 +24,10 @@ platform = ["dep:singctl-platform"]
 [dependencies]
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+futures = "0.3"
 hex = "0.4"
 libc = "0.2"
+netstack-smoltcp = "0.2.5"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
 serde = { version = "1", features = ["derive"] }
@@ -32,9 +35,11 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal", "process", "fs"] }
+tun-rs = { version = "2.8.21", features = ["async"] }
 url = "2"
 
 # Sibling crates in the same rust/ tree (standalone packages, no workspace).
+singctl-engine = { path = "engine", optional = true }
 singctl-platform = { path = "platform", optional = true }
 singctl-ui = { path = "ui", optional = true }
 singctl-update = { path = "update", optional = true }

@@ -107,7 +107,7 @@ impl Parsed {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for raw in &self.subs {
-            for u in raw.split(|c: char| matches!(c, '\n' | '\r' | '\t' | ' ' | ';' | ',')) {
+            for u in raw.split(['\n', '\r', '\t', ' ', ';', ',']) {
                 let t = u.trim();
                 if !t.is_empty() && seen.insert(t.to_string()) {
                     out.push(t.to_string());
@@ -422,12 +422,12 @@ fn load_env_file(path: &str) -> Result<(), String> {
 }
 
 fn apply_env(p: &mut Parsed) -> Result<(), String> {
-    if p.subs.is_empty() {
-        if let Ok(v) = std::env::var("SINGCTL_SUB") {
-            let v = v.trim();
-            if !v.is_empty() {
-                p.subs.push(v.to_string());
-            }
+    if p.subs.is_empty()
+        && let Ok(v) = std::env::var("SINGCTL_SUB")
+    {
+        let v = v.trim();
+        if !v.is_empty() {
+            p.subs.push(v.to_string());
         }
     }
     if p.keys.is_empty() {
@@ -437,31 +437,31 @@ fn apply_env(p: &mut Parsed) -> Result<(), String> {
                 p.keys.push(v.to_string());
             }
         }
-        if p.keys.is_empty() {
-            if let Ok(v) = std::env::var("SINGCTL_KEY") {
-                let v = v.trim();
-                if !v.is_empty() {
-                    p.keys.push(v.to_string());
-                }
+        if p.keys.is_empty()
+            && let Ok(v) = std::env::var("SINGCTL_KEY")
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                p.keys.push(v.to_string());
             }
         }
     }
-    if p.port == 0 {
-        if let Ok(v) = std::env::var("SINGCTL_PORT") {
-            let v = v.trim();
-            if !v.is_empty() {
-                p.port = v
-                    .parse::<i32>()
-                    .map_err(|_| format!("SINGCTL_PORT: invalid port {:?}", v))?;
-            }
+    if p.port == 0
+        && let Ok(v) = std::env::var("SINGCTL_PORT")
+    {
+        let v = v.trim();
+        if !v.is_empty() {
+            p.port = v
+                .parse::<i32>()
+                .map_err(|_| format!("SINGCTL_PORT: invalid port {:?}", v))?;
         }
     }
-    if p.clash_secret.is_empty() {
-        if let Ok(v) = std::env::var("SINGCTL_CLASH_SECRET") {
-            let v = v.trim();
-            if !v.is_empty() {
-                p.clash_secret = v.to_string();
-            }
+    if p.clash_secret.is_empty()
+        && let Ok(v) = std::env::var("SINGCTL_CLASH_SECRET")
+    {
+        let v = v.trim();
+        if !v.is_empty() {
+            p.clash_secret = v.to_string();
         }
     }
     if let Ok(v) = std::env::var("SINGCTL_CLASH_API") {
@@ -547,16 +547,13 @@ fn tail_file(path: &Path) -> Result<(), String> {
 
 fn run_control_command(p: &Parsed) -> i32 {
     let dir = config_dir();
-    let inst = match control::read_instance(&dir) {
-        Ok(i) => Some(i),
-        Err(_) => None,
-    };
+    let inst = control::read_instance(&dir).ok();
     let alive = inst.as_ref().map(control::is_current).unwrap_or(false);
     if !alive {
-        if inst.is_some() {
+        if let Some(stale) = &inst {
             eprintln!(
                 "note: stale advertisement found (PID {} is not verified); startup will clean it under the lifetime lock",
-                inst.as_ref().unwrap().pid
+                stale.pid
             );
         }
         eprintln!("error: no running singctl instance found.");
@@ -569,7 +566,10 @@ fn run_control_command(p: &Parsed) -> i32 {
         }
         return 1;
     }
-    let inst = inst.unwrap();
+    let Some(inst) = inst else {
+        eprintln!("error: no running singctl instance found.");
+        return 1;
+    };
     if p.stop {
         if !confirm(
             &format!("Stop singctl (PID {})?", inst.pid),
@@ -807,11 +807,11 @@ async fn run_cli_inner(args: Vec<String>) -> i32 {
                     eprintln!("error: {}", redact_secrets(&e));
                     return 1;
                 }
-            } else if p.proxy {
-                if let Err(e) = control::request(&sock, "MODE", "proxy") {
-                    eprintln!("error: {}", redact_secrets(&e));
-                    return 1;
-                }
+            } else if p.proxy
+                && let Err(e) = control::request(&sock, "MODE", "proxy")
+            {
+                eprintln!("error: {}", redact_secrets(&e));
+                return 1;
             }
             if let Ok(st) = control::query_status(&sock) {
                 println!("singctl: instance PID {}, mode {}", st.pid, st.mode);
@@ -1070,12 +1070,14 @@ async fn run_local(p: Parsed, dir_in: &Path, child: bool) -> i32 {
         }
     }
 
-    if p.headless && svc.effective_links().is_empty() && p.combined_keys().trim().is_empty() {
-        if svc.subscriptions_snapshot().is_empty() {
-            println!(
-                "singctl: no key or subscription configured yet — waiting (add one via the GUI, --attach, or KEYS-ADD)"
-            );
-        }
+    if p.headless
+        && svc.effective_links().is_empty()
+        && p.combined_keys().trim().is_empty()
+        && svc.subscriptions_snapshot().is_empty()
+    {
+        println!(
+            "singctl: no key or subscription configured yet — waiting (add one via the GUI, --attach, or KEYS-ADD)"
+        );
     }
 
     let sock = control::socket_path(dir);

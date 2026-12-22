@@ -19,10 +19,10 @@ pub const MAX_CONTROL_REPLY: usize = 32 * 1024 * 1024;
 /// isolated installs rely on it); otherwise `<home>/.config/singctl`. Under
 /// sudo the invoking user's home is used, mirroring v1.17.0's realConfigDir.
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("SINGCTL_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("SINGCTL_CONFIG_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     if let Some(home) = invoking_home() {
         return PathBuf::from(home).join(".config").join("singctl");
@@ -31,17 +31,16 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn invoking_home() -> Option<String> {
-    if unsafe { libc::geteuid() } == 0 {
-        if let Ok(user) = std::env::var("SUDO_USER") {
-            if let Some(home) = home_for_user(&user) {
-                return Some(home);
-            }
-        }
+    if unsafe { libc::geteuid() } == 0
+        && let Ok(user) = std::env::var("SUDO_USER")
+        && let Some(home) = home_for_user(&user)
+    {
+        return Some(home);
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            return Some(home);
-        }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Some(home);
     }
     home_for_uid(unsafe { libc::geteuid() })
 }
@@ -171,10 +170,11 @@ pub fn safe_join(root: &Path, rel: &str) -> io::Result<PathBuf> {
 /// Existing legacy directories created with 0755 are tightened to 0700 only
 /// after ownership and symlink checks pass.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if let Some(parent) = dir.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)?;
     }
     match fs::symlink_metadata(dir) {
         Ok(md) => {

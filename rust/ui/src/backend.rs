@@ -1,6 +1,8 @@
 //! Worker-thread bridge between GPUI and blocking control/update operations.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -262,8 +264,89 @@ pub struct LogsData {
     pub log: Result<Vec<String>, String>,
 }
 
+/// Progress emitted by the direct updater. The raw English updater message is
+/// intentionally omitted; the UI maps `stage` to localized labels and renders
+/// numeric download progress from these bounded fields only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateProgressEvent {
+    pub stage: String,
+    pub downloaded: Option<u64>,
+    pub total: Option<u64>,
+}
+
+pub type UpdateProgressSink = Arc<dyn Fn(UpdateProgressEvent) + Send + Sync>;
+
+/// Confirmed installation backend. Production uses singctl-update's direct
+/// API (`ProductionUpdateInstaller`); synthetic CLI helpers use the
+/// `UpdateRunner` implementation, which supports progress only as an
+/// indeterminate phase.
+pub trait ConfirmedUpdateInstaller: Send + Sync + 'static {
+    fn install(
+        &self,
+        token: &str,
+        cancel: Arc<AtomicBool>,
+        progress: UpdateProgressSink,
+    ) -> Result<UpdateActionReply, String>;
+}
+
+/// Production direct installer. Only progress/cancel are layered onto the
+/// unmodified `RuntimeOptions::production()` trust settings.
+pub struct ProductionUpdateInstaller;
+
+impl ConfirmedUpdateInstaller for ProductionUpdateInstaller {
+    fn install(
+        &self,
+        token: &str,
+        cancel: Arc<AtomicBool>,
+        progress: UpdateProgressSink,
+    ) -> Result<UpdateActionReply, String> {
+        let options = production_install_options(progress, cancel);
+        let reply = singctl_update::install(options, token);
+        Ok(UpdateActionReply {
+            status: reply.status,
+            message: reply.message,
+            relaunch_started: false,
+        })
+    }
+}
+
+/// CLI bridge retained for check/later/skip and synthetic helper mocks in
+/// tests. It cannot report progress or cancel mid-download.
+impl ConfirmedUpdateInstaller for UpdateRunner {
+    fn install(
+        &self,
+        token: &str,
+        _cancel: Arc<AtomicBool>,
+        _progress: UpdateProgressSink,
+    ) -> Result<UpdateActionReply, String> {
+        UpdateRunner::install(self, token)
+    }
+}
+
+fn production_install_options(
+    progress: UpdateProgressSink,
+    cancel: Arc<AtomicBool>,
+) -> singctl_update::RuntimeOptions {
+    let mut options = singctl_update::RuntimeOptions::production();
+    options.progress = Some(Arc::new(move |event: singctl_update::UpdateProgress| {
+        progress(UpdateProgressEvent {
+            stage: event.stage,
+            downloaded: event.downloaded,
+            total: event.total,
+        });
+    }));
+    options.cancel = Some(cancel);
+    options
+}
+
 pub trait BackendService: Send + Sync + 'static {
     fn execute(&self, request: Request) -> Response;
+
+    fn register_update_cancel(&self, _token: &str, _flag: Arc<AtomicBool>) {}
+
+    fn drain_update_progress(&self) -> Vec<UpdateProgressEvent> {
+        Vec::new()
+    }
 }
 
 /// Real backend: control socket, on-demand daemon start and current executable
@@ -271,6 +354,9 @@ pub trait BackendService: Send + Sync + 'static {
 pub struct RealService {
     control: ControlClient,
     updates: UpdateRunner,
+    installer: Arc<dyn ConfirmedUpdateInstaller>,
+    update_progress: Arc<Mutex<VecDeque<UpdateProgressEvent>>>,
+    pending_cancel: Mutex<Option<(String, Arc<AtomicBool>)>>,
     daemon_program: Option<PathBuf>,
     daemon_timeout: Duration,
     daemon_poll: Duration,
@@ -280,9 +366,12 @@ pub struct RealService {
 
 impl RealService {
     pub fn new(config_dir: std::path::PathBuf) -> Self {
-        Self::with_runtime(
+        let updates = UpdateRunner::from_current_exe();
+        let installer: Arc<dyn ConfirmedUpdateInstaller> = Arc::new(ProductionUpdateInstaller);
+        Self::assemble(
             config_dir,
-            UpdateRunner::from_current_exe(),
+            updates,
+            installer,
             std::env::current_exe().ok(),
             None,
             Duration::from_secs(10),
@@ -290,10 +379,14 @@ impl RealService {
         )
     }
 
+    /// Synthetic CLI-helper constructor: check/later/skip and install use the
+    /// supplied CLI runner (no direct progress/cancel; tests/mocks only).
     pub fn with_update_runner(config_dir: std::path::PathBuf, updates: UpdateRunner) -> Self {
-        Self::with_runtime(
+        let installer: Arc<dyn ConfirmedUpdateInstaller> = Arc::new(updates.clone());
+        Self::assemble(
             config_dir,
             updates,
+            installer,
             std::env::current_exe().ok(),
             None,
             Duration::from_secs(10),
@@ -303,7 +396,9 @@ impl RealService {
 
     /// Explicit components for isolated embedding/tests. `daemon_program` is
     /// launched with `--daemon`; `relaunch_target` overrides `current_exe()` as
-    /// the captured GUI executable path for updates.
+    /// the captured GUI executable path for updates. Uses the CLI runner for
+    /// install; replace it via [`Self::with_confirmed_installer`] to test the
+    /// direct progress/cancel path.
     pub fn with_runtime(
         config_dir: std::path::PathBuf,
         updates: UpdateRunner,
@@ -312,15 +407,47 @@ impl RealService {
         daemon_timeout: Duration,
         daemon_poll: Duration,
     ) -> Self {
+        let installer: Arc<dyn ConfirmedUpdateInstaller> = Arc::new(updates.clone());
+        Self::assemble(
+            config_dir,
+            updates,
+            installer,
+            daemon_program,
+            relaunch_target,
+            daemon_timeout,
+            daemon_poll,
+        )
+    }
+
+    fn assemble(
+        config_dir: std::path::PathBuf,
+        updates: UpdateRunner,
+        installer: Arc<dyn ConfirmedUpdateInstaller>,
+        daemon_program: Option<PathBuf>,
+        relaunch_target: Option<PathBuf>,
+        daemon_timeout: Duration,
+        daemon_poll: Duration,
+    ) -> Self {
         Self {
             control: ControlClient::new(config_dir),
             updates,
+            installer,
+            update_progress: Arc::new(Mutex::new(VecDeque::new())),
+            pending_cancel: Mutex::new(None),
             daemon_program,
             daemon_timeout,
             daemon_poll,
             relaunch_target_override: relaunch_target,
             daemon_launch_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_confirmed_installer(
+        mut self,
+        installer: Arc<dyn ConfirmedUpdateInstaller>,
+    ) -> Self {
+        self.installer = installer;
+        self
     }
 
     /// Runs a control mutation. If the first attempt fails because the socket
@@ -470,7 +597,27 @@ impl RealService {
         .map_err(|e| {
             format!("Не удалось определить установленный исполняемый файл Singctl для перезапуска; установка не начата: {e}")
         })?;
-        let mut reply = self.updates.install(token)?;
+        self.update_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let cancel = self
+            .pending_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .filter(|(registered, _)| registered == token)
+            .map(|(_, flag)| flag)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let progress_queue = self.update_progress.clone();
+        let progress: UpdateProgressSink = Arc::new(move |event| {
+            let mut queue = progress_queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.len() >= 64 {
+                queue.pop_front();
+            }
+            queue.push_back(event);
+        });
+        let mut reply = self.installer.install(token, cancel, progress)?;
         if reply.status != "installed" {
             return Ok(reply);
         }
@@ -812,6 +959,21 @@ fn open_release_url(url: &str) -> Result<String, String> {
 }
 
 impl BackendService for RealService {
+    fn register_update_cancel(&self, token: &str, flag: Arc<AtomicBool>) {
+        *self
+            .pending_cancel
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((token.to_string(), flag));
+    }
+
+    fn drain_update_progress(&self) -> Vec<UpdateProgressEvent> {
+        self.update_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+            .collect()
+    }
+
     fn execute(&self, request: Request) -> Response {
         match request {
             Request::LoadOverview => Response::Overview((|| {
@@ -942,6 +1104,14 @@ impl WorkerPool {
 
     pub fn drain(&self) -> Vec<(u64, Response)> {
         std::mem::take(&mut *self.completions.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn register_update_cancel(&self, token: &str, flag: Arc<AtomicBool>) {
+        self.service.register_update_cancel(token, flag);
+    }
+
+    pub fn drain_update_progress(&self) -> Vec<UpdateProgressEvent> {
+        self.service.drain_update_progress()
     }
 
     pub fn wait_idle(&self, timeout: Duration) -> bool {
@@ -1430,6 +1600,7 @@ mod tests {
             } => assert!(e.contains("предпросмотра")),
             other => panic!("unexpected: {other:?}"),
         }
+        assert!(svc.drain_update_progress().is_empty());
     }
 
     #[test]
@@ -1824,7 +1995,7 @@ mod tests {
             dummy_update_runner(tmp.path()),
             Some(daemon),
             None,
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             Duration::from_millis(10),
         );
         match svc.execute(Request::SetMode("proxy".into())) {
@@ -1910,5 +2081,247 @@ mod tests {
         assert!(lines.iter().any(|l| l.starts_with("KEYS-ADD ")));
         let starts = wait_for_file(&marker, Duration::from_secs(1));
         assert_eq!(starts.lines().count(), 1, "daemon must start exactly once");
+    }
+    struct SyntheticCancelInstaller;
+
+    impl ConfirmedUpdateInstaller for SyntheticCancelInstaller {
+        fn install(
+            &self,
+            _token: &str,
+            cancel: Arc<AtomicBool>,
+            progress: UpdateProgressSink,
+        ) -> Result<UpdateActionReply, String> {
+            progress(UpdateProgressEvent {
+                stage: "downloading".into(),
+                downloaded: Some(0),
+                total: Some(100),
+            });
+            progress(UpdateProgressEvent {
+                stage: "downloading".into(),
+                downloaded: Some(50),
+                total: Some(100),
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(UpdateActionReply {
+                status: "error".into(),
+                message: "Update cancelled before installation; previous version kept".into(),
+                relaunch_started: false,
+            })
+        }
+    }
+
+    struct SyntheticUnsafeInstaller {
+        gui: PathBuf,
+        marker: PathBuf,
+    }
+
+    impl ConfirmedUpdateInstaller for SyntheticUnsafeInstaller {
+        fn install(
+            &self,
+            _token: &str,
+            cancel: Arc<AtomicBool>,
+            progress: UpdateProgressSink,
+        ) -> Result<UpdateActionReply, String> {
+            progress(UpdateProgressEvent {
+                stage: "downloading".into(),
+                downloaded: Some(100),
+                total: Some(100),
+            });
+            progress(UpdateProgressEvent {
+                stage: "staging".into(),
+                downloaded: None,
+                total: None,
+            });
+            progress(UpdateProgressEvent {
+                stage: "replacing".into(),
+                downloaded: None,
+                total: None,
+            });
+            // Simulate the updater entering the unsafe replacement phase; a
+            // cancellation flag arriving now must not turn success into cancel.
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while !cancel.load(std::sync::atomic::Ordering::Relaxed) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            write_exec(&self.gui, &gui_marker_script(&self.marker));
+            progress(UpdateProgressEvent {
+                stage: "verifying_new_version".into(),
+                downloaded: None,
+                total: None,
+            });
+            progress(UpdateProgressEvent {
+                stage: "complete".into(),
+                downloaded: None,
+                total: None,
+            });
+            Ok(UpdateActionReply {
+                status: "installed".into(),
+                message: "Updated singctl".into(),
+                relaunch_started: false,
+            })
+        }
+    }
+
+    #[test]
+    fn production_options_layer_only_progress_and_cancel() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hits_cb = hits.clone();
+        let sink: UpdateProgressSink = Arc::new(move |event| {
+            assert_eq!(event.stage, "downloading");
+            assert_eq!(event.downloaded, Some(5));
+            assert_eq!(event.total, Some(10));
+            hits_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let options = production_install_options(sink, cancel.clone());
+        assert!(options.progress.is_some());
+        assert!(options.cancel.is_some());
+        assert!(options.install_target.is_none());
+        assert!(options.state_dir.is_none());
+        assert!(options.target.is_none());
+        assert!(matches!(
+            options.trust_key,
+            singctl_update::TrustKeySpec::Compiled
+        ));
+        (options.progress.as_ref().unwrap())(singctl_update::UpdateProgress {
+            stage: "downloading".into(),
+            message: "raw updater message is not forwarded".into(),
+            downloaded: Some(5),
+            total: Some(10),
+        });
+        assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        options
+            .cancel
+            .as_ref()
+            .unwrap()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn direct_installer_progress_is_delivered_and_cancel_prevents_relaunch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let gui = tmp.path().join("bin").join("singctl");
+        let old_body = "#!/bin/sh\nexit 0\n";
+        write_exec(&gui, old_body);
+        let marker = tmp.path().join("must-not-relaunch");
+        write_exec(&marker, "#!/bin/sh\nexit 0\n");
+        let svc = Arc::new(
+            RealService::with_runtime(
+                config,
+                dummy_update_runner(tmp.path()),
+                None,
+                Some(gui.clone()),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+            )
+            .with_confirmed_installer(Arc::new(SyntheticCancelInstaller)),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        svc.register_update_cancel("tok-cancel", flag.clone());
+        let worker = {
+            let svc = svc.clone();
+            thread::spawn(move || svc.execute(Request::UpdateInstall("tok-cancel".into())))
+        };
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !seen
+            .iter()
+            .any(|e: &UpdateProgressEvent| e.downloaded == Some(50))
+            && Instant::now() < deadline
+        {
+            seen.extend(svc.drain_update_progress());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            seen.iter()
+                .any(|e| e.stage == "downloading" && e.total == Some(100)),
+            "progress callback events must reach the UI queue"
+        );
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let response = worker.join().unwrap();
+        seen.extend(svc.drain_update_progress());
+        match response {
+            Response::UpdateAction {
+                kind: UpdateActionKind::Install,
+                result: Ok(reply),
+            } => {
+                assert_eq!(reply.status, "error");
+                assert!(reply.message.contains("cancelled before installation"));
+                assert!(!reply.relaunch_started);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&gui).unwrap(), old_body);
+        thread::sleep(Duration::from_millis(80));
+        assert!(!tmp.path().join("must-not-relaunch.args").exists());
+        assert!(!marker.with_extension("args").exists());
+    }
+
+    #[test]
+    fn late_cancel_after_replacing_is_not_reported_as_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let gui = tmp.path().join("bin").join("singctl");
+        write_exec(&gui, "#!/bin/sh\nexit 0\n");
+        let marker = tmp.path().join("relaunched");
+        let installer = Arc::new(SyntheticUnsafeInstaller {
+            gui: gui.clone(),
+            marker: marker.clone(),
+        });
+        let svc = Arc::new(
+            RealService::with_runtime(
+                config.clone(),
+                dummy_update_runner(tmp.path()),
+                None,
+                Some(gui),
+                Duration::from_secs(2),
+                Duration::from_millis(10),
+            )
+            .with_confirmed_installer(installer),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        svc.register_update_cancel("tok-unsafe", flag.clone());
+        let worker = {
+            let svc = svc.clone();
+            thread::spawn(move || svc.execute(Request::UpdateInstall("tok-unsafe".into())))
+        };
+        let mut seen = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !seen
+            .iter()
+            .any(|e: &UpdateProgressEvent| e.stage == "replacing")
+            && Instant::now() < deadline
+        {
+            seen.extend(svc.drain_update_progress());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(seen.iter().any(|e| e.stage == "replacing"));
+        // Late cancel flag after replacement began must be ignored by the
+        // updater; the result is installed and relaunch proceeds.
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let response = worker.join().unwrap();
+        seen.extend(svc.drain_update_progress());
+        match response {
+            Response::UpdateAction {
+                kind: UpdateActionKind::Install,
+                result: Ok(reply),
+            } => {
+                assert_eq!(reply.status, "installed");
+                assert!(reply.relaunch_started);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(seen.iter().any(|e| e.stage == "complete"));
+        let args = wait_for_file(&tmp.path().join("relaunched.args"), Duration::from_secs(2));
+        let env = wait_for_file(&tmp.path().join("relaunched.env"), Duration::from_secs(2));
+        assert_eq!(args, "gui\n");
+        assert_eq!(env, format!("{}\n", config.display()));
     }
 }

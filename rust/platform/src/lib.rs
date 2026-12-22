@@ -40,7 +40,10 @@
 pub mod dns;
 pub mod files;
 pub mod installer;
+pub mod macos_native;
 pub mod neetext;
+pub mod netext_core;
+pub mod netext_provider;
 pub mod netmon;
 pub mod netstate;
 pub mod osrun;

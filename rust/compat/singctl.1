@@ -20,10 +20,10 @@ user-level background service, the control-socket protocol (all 43 v1.17.0
 verbs), profile/subscription storage and migration, local SOCKS5/HTTP proxy
 listeners, failover/URLTest, firewall rules, settings, logging, traffic and
 connections, and a local Clash-compatible API. The network protocols are
-provided by the in-tree Rust engine when linked; no Go, sing-box, Xray, SwiftUI,
-Node or TUI is required. This QA checkpoint build has no engine dependency and
-fails closed with an unmistakable "protocol engine unavailable" error for any
-tunnel dial or proxy/VPN mode instead of reporting success or protection.
+provided by the in-tree Rust engine linked by default; no Go, sing-box, Xray,
+SwiftUI, Node or TUI is required. A build with the engine feature disabled fails
+closed with an unmistakable "protocol engine unavailable" error for any tunnel
+dial or proxy/VPN mode instead of reporting success or protection.
 .PP
 There is no interactive terminal UI. The desktop window is opened with
 .B singctl gui
@@ -44,10 +44,25 @@ or OS state by itself.
 .PP
 Proxy mode listens on loopback (SOCKS5 127.0.0.1:1080 and HTTP 127.0.0.1:2080
 by default) and fails closed without direct egress when no tunnel is
-available. VPN (TUN) mode and the macOS VPN fail-closed blocking TUN are not
-implemented in this Rust build: requesting them returns an explicit error and
-never reports protection that is not present. Loopback proxy mode runs without
-root as a user service; OS-level system proxy, DNS/VPN cleanup, per-app
+available. SOCKS5 supports CONNECT and UDP ASSOCIATE; UDP datagrams (including
+DNS queries/responses by domain name) are relayed through the tunnel without
+local resolution, and protocols without UDP support fail closed. Network
+changes/wake are detected by the service and reset engine generation, active
+connections and probes.
+.PP
+VPN (TUN) mode starts an in-process TUN data plane (tun-rs + netstack-smoltcp)
+on macOS/Linux: TCP/UDP traffic is tunnelled through the configured engine
+links, UDP DNS queries are intercepted and forwarded through the tunnel, and
+proxy server egress endpoints receive bypass routes before split default routes
+so traffic does not loop. Route setup is a transaction: only successfully added
+routes are rolled back on failure/stop, and an unresolvable endpoint or failed
+route aborts VPN closed. VPN requires macOS root or Linux root/CAP_NET_ADMIN
+(privileges are checked before OS operations; the CLI never invokes sudo).
+macOS `--vpn-fail-closed` uses the platform two-check/3 s loss detector and
+starts a best-effort emergency blocking TUN after confirmed loss; it does not
+protect if singctl stops. Unsupported or unavailable paths return an explicit
+error and never report protection that is not present. Loopback proxy mode runs
+without root as a user service; OS-level system proxy, DNS/VPN cleanup, per-app
 extension and startup integration are delegated to the platform crate and fail
 closed with a specific message when unavailable.
 .SH SUBCOMMANDS
@@ -101,15 +116,17 @@ Verbose service logging (level=info). The default is a quiet
 level, which keeps errors but drops the per-connection log firehose.
 .TP
 .B \-\-vpn
-Request VPN (TUN) mode on start. VPN/TUN mode is not available in this Rust
-build and fails closed with a specific error; the service stays in off mode
-instead of claiming VPN protection.
+Request VPN (TUN) mode on start. Requires the engine/platform features and
+macOS root or Linux root/CAP_NET_ADMIN; unavailable privileges or platform/TUN
+errors fail closed and stay off instead of claiming VPN protection.
 .TP
 .B \-\-vpn\-fail\-closed
-macOS-only fail-closed VPN-loss preference preserved from v1.17.0. The TUN
-blocking driver is not implemented in this Rust build, so enabling it returns
-an explicit unavailable error and the preference is never reported as active;
-it is preserved on disk for migration compatibility.
+macOS-only fail-closed VPN-loss preference preserved from v1.17.0. If the VPN
+TUN is confirmed lost (two checks after a 3 s grace), a best-effort emergency
+blocking TUN with split routes drops packets and the status reports that
+protection is active; losing it reports that traffic is NOT protected. This
+best-effort protection does not survive singctl stopping. Enabling it on other
+platforms is rejected explicitly.
 .TP
 .BR \-p ", " \-\-proxy
 Enable proxy mode on start.
@@ -120,7 +137,8 @@ terminal closes. Re-execs the same executable headless with setsid and an
 inherited lifetime lock descriptor; the key is loaded from the saved profile and
 never placed in argv. Without explicit `--proxy`/`--vpn` an on-demand `--daemon`
 stays in off mode regardless of saved autostart/active state (update restart
-re-applies the previous mode via explicit MODE when an engine is linked), and
+re-applies the previous mode via explicit MODE in the default engine-linked
+build, while a disabled-engine build fails closed), and
 an empty profile may start an off-mode waiting service. Manage it with
 .BR \-\-status ", " \-\-attach " and " \-\-stop .
 .TP
@@ -279,10 +297,11 @@ for discovery and update verification.
 Service log output (rotated at 8 MiB to singbox.log.1); never contains keys or
 scheduled update offers.
 .SH NOTES
-Loopback proxy mode and the user service do not require root. VPN/TUN and
-macOS system-extension capture require OS support that is not bundled in this
-build; unavailable actions fail closed with an explicit reason instead of
-pretending protection. A recursive directory 0700 / sensitive files 0600,
+Loopback proxy mode and the user service do not require root. VPN (TUN) mode
+requires macOS root or Linux root/CAP_NET_ADMIN and a working TUN device;
+unavailable privileges/features fail closed with an explicit reason instead of
+pretending protection. macOS system-extension capture remains platform-owned
+and requires OS support not bundled here; unavailable actions fail closed. A recursive directory 0700 / sensitive files 0600,
 owner/symlink checks and atomic migration backups are enforced. Opening the
 desktop window (including Finder and preview) never starts a service, creates
 files/settings, forces a connection or changes OS proxy/DNS/VPN state by

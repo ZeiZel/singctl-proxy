@@ -201,8 +201,10 @@ fn go_json_escaping_and_explicit_settings_roundtrip() {
     let loaded = store.load_settings().unwrap().unwrap();
     assert_eq!(loaded.socks_port, 7890);
     assert_eq!(loaded.extra["UnknownSetting"]["x"], 1);
-    let mut state = StateDoc::default();
-    state.selected_proxy = "proxy-1".into();
+    let mut state = StateDoc {
+        selected_proxy: "proxy-1".into(),
+        ..Default::default()
+    };
     state.extra.insert("future".into(), json!(true));
     store.save_state(&state).unwrap();
     let loaded_state = store.load_state().unwrap();

@@ -23,6 +23,8 @@
     <true/>
     <key>SingctlManaged</key>
     <true/>
+    <key>NSSystemExtensionUsageDescription</key>
+    <string>Singctl uses the system extension to route network traffic of applications you select through your configured proxy.</string>
     <key>LSEnvironment</key>
     <dict>
         <key>SINGCTL_GUI_LAUNCH</key>
