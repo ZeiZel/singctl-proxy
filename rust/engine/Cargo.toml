@@ -30,7 +30,7 @@ md-5 = "0.10"
 rand = "0.8"
 regex = "1"
 rsteria2 = "0.1.1"
-rustls = { package = "shaped-rustls", version = "0.23.4600", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { package = "shaped-rustls", version = "0.23.4600", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

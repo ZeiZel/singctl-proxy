@@ -65,10 +65,12 @@ impl GrpcDialer {
                 alpn,
             )
             .await?;
-            if stream.alpn_protocol().map(|p| p.to_vec()).as_deref() != Some(b"h2".as_slice()) {
+            if let Some(proto) = stream.alpn_protocol()
+                && proto != b"h2"
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "tls: server did not negotiate h2 ALPN",
+                    "tls: server negotiated non-h2 ALPN for gRPC",
                 ));
             }
             Ok(Box::new(stream))
@@ -82,10 +84,12 @@ impl GrpcDialer {
                 },
             )
             .await?;
-            if stream.alpn_protocol().map(|p| p.to_vec()).as_deref() != Some(b"h2".as_slice()) {
+            if let Some(proto) = stream.alpn_protocol()
+                && proto != b"h2"
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "tls: server did not negotiate h2 ALPN",
+                    "tls: server negotiated non-h2 ALPN for gRPC",
                 ));
             }
             Ok(Box::new(stream))

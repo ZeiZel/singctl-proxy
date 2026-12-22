@@ -47,6 +47,9 @@ singctl-update = { path = "update", optional = true }
 [patch.crates-io]
 gpui = { path = "ui/vendor/gpui" }
 gpui-macros = { path = "ui/vendor/gpui-macros" }
+# gpui_platform_linux 0.3.0 calls unstable `str::trim_prefix` in Linux GPU hint
+# parsing; the vendored copy uses the stable equivalent on Rust 1.99.
+gpui_platform_linux = { path = "ui/vendor/gpui_platform_linux" }
 
 [profile.release]
 opt-level = 2

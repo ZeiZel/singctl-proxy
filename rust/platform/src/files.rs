@@ -16,6 +16,87 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+fn apple_root_alias_target(alias: &str) -> Option<&'static str> {
+    match alias {
+        "/var" => Some("/private/var"),
+        "/tmp" => Some("/private/tmp"),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apple_alias_values_allowed(
+    alias: &str,
+    link_target: &Path,
+    link_uid: u32,
+    target_is_dir: bool,
+    target_is_symlink: bool,
+    target_uid: u32,
+    private_is_dir: bool,
+    private_is_symlink: bool,
+    private_uid: u32,
+) -> bool {
+    let Some(want) = apple_root_alias_target(alias) else {
+        return false;
+    };
+    if link_uid != 0 {
+        return false;
+    }
+    let abs_target = if link_target.is_absolute() {
+        link_target.to_path_buf()
+    } else {
+        Path::new("/").join(link_target)
+    };
+    if abs_target != Path::new(want) {
+        return false;
+    }
+    target_is_dir
+        && !target_is_symlink
+        && target_uid == 0
+        && private_is_dir
+        && !private_is_symlink
+        && private_uid == 0
+}
+
+/// On macOS, `/var` -> `private/var` and `/tmp` -> `private/tmp` are Apple
+/// root-owned system aliases present on every install. Allow only those two
+/// verified aliases; every other symlinked ancestor stays rejected.
+#[cfg(target_os = "macos")]
+fn allowed_macos_root_alias(cur: &Path, link_meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(alias) = cur.to_str() else {
+        return false;
+    };
+    let Some(want) = apple_root_alias_target(alias) else {
+        return false;
+    };
+    let Ok(link_target) = fs::read_link(cur) else {
+        return false;
+    };
+    let Ok(private_meta) = fs::symlink_metadata("/private") else {
+        return false;
+    };
+    let Ok(target_meta) = fs::symlink_metadata(want) else {
+        return false;
+    };
+    apple_alias_values_allowed(
+        alias,
+        &link_target,
+        link_meta.uid(),
+        target_meta.is_dir(),
+        target_meta.file_type().is_symlink(),
+        target_meta.uid(),
+        private_meta.is_dir(),
+        private_meta.file_type().is_symlink(),
+        private_meta.uid(),
+    )
+}
+
+#[cfg(not(target_os = "macos"))]
+fn allowed_macos_root_alias(_cur: &Path, _link_meta: &fs::Metadata) -> bool {
+    false
+}
+
 /// Reject any existing symlink component in an absolute path, including the
 /// final component. Relative paths are resolved against the current directory
 /// only for this check; callers that create files still use the original path.
@@ -41,7 +122,7 @@ pub fn reject_symlink_ancestors(path: &Path) -> Result<(), String> {
                 cur.push(part);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        if meta.file_type().is_symlink() {
+                        if meta.file_type().is_symlink() && !allowed_macos_root_alias(&cur, &meta) {
                             return Err(format!(
                                 "platform: refusing symlinked path component {}",
                                 cur.display()
@@ -331,4 +412,88 @@ pub fn temp_sibling(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
         }
     }
     Err("platform: could not allocate a unique temp path".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_alias_validation_only_accepts_exact_root_owned_aliases() {
+        assert_eq!(apple_root_alias_target("/var"), Some("/private/var"));
+        assert_eq!(apple_root_alias_target("/tmp"), Some("/private/tmp"));
+        assert_eq!(apple_root_alias_target("/var/folders"), None);
+        assert_eq!(apple_root_alias_target("/tmp/x"), None);
+        assert_eq!(apple_root_alias_target("/etc"), None);
+        let ok = |alias: &str, target: &str, link_uid: u32, target_uid: u32, priv_uid: u32| {
+            apple_alias_values_allowed(
+                alias,
+                Path::new(target),
+                link_uid,
+                true,
+                false,
+                target_uid,
+                true,
+                false,
+                priv_uid,
+            )
+        };
+        assert!(ok("/var", "private/var", 0, 0, 0));
+        assert!(ok("/var", "/private/var", 0, 0, 0));
+        assert!(ok("/tmp", "private/tmp", 0, 0, 0));
+        assert!(ok("/tmp", "/private/tmp", 0, 0, 0));
+        // Wrong target, wrong alias path, non-root owner, non-dir, symlinked
+        // target, or wrong /private owner are all rejected.
+        assert!(!ok("/var", "private/tmp", 0, 0, 0));
+        assert!(!ok("/var", "/tmp", 0, 0, 0));
+        assert!(!ok("/var", "private/var/..", 0, 0, 0));
+        assert!(!ok("/var/folders", "private/var", 0, 0, 0));
+        assert!(!ok("/var", "private/var", 501, 0, 0));
+        assert!(!ok("/var", "private/var", 0, 501, 0));
+        assert!(!ok("/var", "private/var", 0, 0, 501));
+        assert!(!apple_alias_values_allowed(
+            "/var",
+            Path::new("private/var"),
+            0,
+            false,
+            false,
+            0,
+            true,
+            false,
+            0
+        ));
+        assert!(!apple_alias_values_allowed(
+            "/tmp",
+            Path::new("private/tmp"),
+            0,
+            true,
+            true,
+            0,
+            true,
+            false,
+            0
+        ));
+        assert!(!apple_alias_values_allowed(
+            "/tmp",
+            Path::new("private/tmp"),
+            0,
+            true,
+            false,
+            0,
+            false,
+            false,
+            0
+        ));
+        assert!(!apple_alias_values_allowed(
+            "/tmp",
+            Path::new("private/tmp"),
+            0,
+            true,
+            false,
+            0,
+            true,
+            true,
+            0
+        ));
+    }
 }

@@ -46,7 +46,27 @@ reject_symlink_components() {
 		[ -n "$part" ] || continue
 		prefix="$prefix/$part"
 		if [ -L "$prefix" ]; then
-			die "refusing symlinked path component: $prefix"
+			local allowed=0
+			if [ "$(uname -s)" = "Darwin" ] && { [ "$prefix" = "/var" ] || [ "$prefix" = "/tmp" ]; }; then
+				local want target real
+				if [ "$prefix" = "/var" ]; then
+					want="private/var"
+					real="/private/var"
+				else
+					want="private/tmp"
+					real="/private/tmp"
+				fi
+				target="$(readlink "$prefix" 2>/dev/null || true)"
+				if { [ "$target" = "$want" ] || [ "$target" = "$real" ]; } \
+					&& [ "$(owner_of "$prefix" 2>/dev/null || true)" = "0" ] \
+					&& [ -d "/private" ] && [ ! -L "/private" ] \
+					&& [ "$(owner_of "/private" 2>/dev/null || true)" = "0" ] \
+					&& [ -d "$real" ] && [ ! -L "$real" ] \
+					&& [ "$(owner_of "$real" 2>/dev/null || true)" = "0" ]; then
+					allowed=1
+				fi
+			fi
+			[ "$allowed" = "1" ] || die "refusing symlinked path component: $prefix"
 		fi
 	done
 }

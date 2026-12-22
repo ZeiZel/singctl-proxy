@@ -130,10 +130,13 @@ Payloads implemented by `handle`:
   `activated`, `activated-pending-reboot`, `failed` with domain/code text). `netext_provider`
   subclasses `NETransparentProxyProvider` with `objc2-network-extension`: start/stop, TCP/UDP
   included rules, source signing-ID matching, typed versioned `handleAppMessage` IPC
-  (`ping`/`status`/`getConfig`/`reloadConfig`), and a TCP SOCKS5 relay over BSD sockets.
-  `netext_core` ports SOCKS5 framing and target/IPC/state rules and is tested on synthetic data.
-  UDP flows are captured and closed fail-closed (not relayed yet); TCP/IPC/activation are not
-  exercised live. Bundle staging is supported via `with_system_extension_executable`,
+  (`ping`/`status`/`getConfig`/`reloadConfig`), a TCP SOCKS5 relay over BSD sockets, and a real
+  UDP SOCKS5 UDP ASSOCIATE relay (`SocksUdpAssociation`) supporting IPv4/IPv6 relay and
+  destination endpoints, bounded datagram/batch sizes, 120 s idle timeout and TCP control
+  liveness. `netext_core` ports SOCKS5 framing, UDP association, bounded `FlowTracker` (default
+  1024 active flows, rejected-flow accounting, shutdown cancellation), target/IPC/state rules and
+  loopback mock tests (IPv4 + IPv6 when available). Native TCP/UDP/IPC/activation still have no
+  live NetworkExtension tests. Bundle staging is supported via `with_system_extension_executable`,
   `with_system_extension_bundle`, `verify_system_extension_bundle`, `bundle_content_digest`,
   `packaging/macos/stage-netext-bundle.sh` and `install-macos.sh --extension-bundle`; signing,
   Developer ID/Team checks and `OSSystemExtensionManager` approval remain external/VM acceptance
@@ -178,7 +181,10 @@ inst.uninstall()?;                       // ownership/checksum-verified removal,
   Existing unmanaged or user-edited targets are also refused during upgrade rather than silently
   replaced. It never touches profile files in the config directory.
 * Symlinked ancestors are rejected before chmod/copy/uninstall (target root, config dir, install
-  parents, source binary, extension bundle, startup unit parents). Target/config/state/journal/
+  parents, source binary, extension bundle, startup unit parents). On macOS only the verified
+  Apple root-owned aliases `/var -> private/var` and `/tmp -> private/tmp` are allowed (checked via
+  lstat owner uid 0, exact readlink target, root-owned `/private` and target directory); all other
+  aliases and nested symlinks are rejected. Target/config/state/journal/
   backup/stage and startup files require the current effective UID as owner (strict for installer
   and startup manager); journal backup/stage dirs must be direct `.singctl-*` children of the
   target root. Free-space is checked before parent creation/copy. Packaging verification parses
@@ -211,7 +217,8 @@ native extension SOCKS5 framing/control-rule/typed-IPC/activation-state pure tes
 Not yet verified here (explicit missing acceptance evidence): real macOS/Linux VM OS changes (proxy
 persistence across reboot, port busy, DNS restore, TUN/sleep/wake, permission denial, uninstall
 restoration), real DNS resolution checks, real Apple extension approval/traffic capture (the native
-`singctl-netext` target is compile-only, unsigned, and its UDP path is currently fail-closed rather
-than relayed), signing and embedded signed extension packaging, real network-change event latency,
+`singctl-netext` target is compile-only and unsigned; UDP relay is loopback-mock tested in core
+but not exercised through a live NetworkExtension), signing and embedded signed extension
+packaging, real network-change event latency,
 Linux non-GNOME desktops and Linux empty-resolver DNS restore, real TUN packet transfer, and Linux
 target cross-compilation (only the host macOS target was built here).

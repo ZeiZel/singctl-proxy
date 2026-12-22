@@ -37,12 +37,42 @@ adapts `singctl_engine::connect` and `singctl_engine::connect_udp`; unsupported 
 return explicit errors and never fall back to direct egress. The optional `--no-default-features`
 build keeps the fail-closed contract: `engine_available()` is false, `SystemConnector` returns
 `ENGINE_UNAVAILABLE_MESSAGE`, `Service::open` publishes it in `STATUS.warning`, and proxy/VPN modes
-fail closed with no listeners and no false success/protection. Root `[patch.crates-io]` patches both
+fail closed with no listeners and no false success/protection. Root `[patch.crates-io]` patches
 vendored `gpui` and `gpui-macros` to `ui/vendor/*` (needed for the repository Rust 1.99 toolchain);
-`rust/Cargo.lock` reflects the path dependencies/patches including `singctl-engine` and
-`singctl-update` (latest UI uses the updater). All sibling crates remain standalone packages; nested
+`rust/Cargo.lock` reflects the path dependencies/patches including `singctl-engine`,
+`singctl-update` and current engine `aws_lc_rs` feature resolution (latest UI uses the updater).
+Root `[patch.crates-io]` and `rust/ui/Cargo.toml` also patch `gpui_platform_linux 0.3.0` to
+`ui/vendor/gpui_platform_linux`: the upstream Linux backend calls unstable `str::trim_prefix` in
+`src/linux/platform.rs` (`read_sysfs_hex_id`, sysfs GPU hint), which breaks the Rust 1.99
+`rust:1.99-bookworm` ARM64 desktop build. The vendored minimal copy preserves Apache-2.0 license,
+crate provenance, and all files are unmodified except that one call, replaced with the stable
+equivalent `content.trim()` + `strip_prefix("0x").unwrap_or(trimmed)` (identical whitespace
+handling and behavior); see `ui/vendor/gpui_platform_linux/README.md`. Both `rust/Cargo.lock` and
+`rust/ui/Cargo.lock` resolve the path patch. All sibling crates remain standalone packages; nested
 `Cargo.lock`/`target/`/`.cargo-ok` are ignored by `rust/.gitignore`, root `rust/Cargo.lock` is
 retained.
+
+### Linux desktop libraries (GPUI Wayland/X11)
+
+The default `ui` feature builds the native GPUI Linux backend (`gpui_platform_linux`, Wayland and
+X11 enabled). A service-only build without desktop libraries can use
+`--no-default-features --features engine,platform,update`; `singctl gui` requires the libraries and
+a Wayland compositor (`WAYLAND_DISPLAY`) or X11 display (`DISPLAY`), while `--headless`/`--daemon`
+work without a graphical session. On Debian/Ubuntu bookworm install the native build/runtime
+libraries (names follow Debian packages; use the distro equivalents elsewhere):
+
+* Build tools/native deps: `build-essential`, `pkg-config`, `cmake` (plus the C toolchain needed by
+  `aws-lc-sys` when the engine's `aws_lc_rs` feature is enabled).
+* Wayland/X11 keyboard and connection libraries: `libwayland-dev`, `libwayland-client0`,
+  `libwayland-cursor0`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libxkbcommon0`,
+  `libxkbcommon-x11-0`, `libxcb1-dev`, `libxcb1`, `libx11-dev`, `libxcursor-dev`, `libxcursor1`.
+* Fonts: `libfontconfig1-dev`, `libfontconfig1`, `libfreetype6-dev`, `libfreetype6` (freetype-sys
+  can also compile its bundled fallback with a C/C++ compiler when system freetype is absent).
+* Graphics runtime: `libegl1-mesa-dev`, `libgl1-mesa-dev`, `libvulkan-dev`, `libegl1`, `libgl1`,
+  `libvulkan1` and a working GPU driver such as `mesa-vulkan-drivers` (wgpu selects Vulkan/GL/EGL
+  at runtime). The patched Linux ARM64 path is checked by source review and formatting here; the
+  actual `rust:1.99-bookworm` Linux container build is run separately by Codex because Docker is
+  not available in this QA environment.
 
 ## Entry points and integration interfaces
 
@@ -305,8 +335,8 @@ VPN loss detector; on other platforms it is reported as macOS-only/inactive (no 
    handling. TUN DNS interception covers UDP/53 through the tunnel with synthetic answers for
    pre-resolved proxy endpoints; TCP DNS falls back to ordinary TCP tunneling to the original
    resolver address. There is no DoH/bootstrap resolver, no OS resolver mutation, and protocols
-   whose engine UDP path is unsupported (e.g. AnyTLS UoT) fail explicitly rather than leaking
-   direct. Network-change OS DNS cache flushing is not invoked by the root watcher; the engine's
+   whose engine UDP path is unsupported (e.g. VLESS XTLS Vision flow or other unsupported UDP
+   feature combinations) fail explicitly rather than leaking direct. Network-change OS DNS cache flushing is not invoked by the root watcher; the engine's
    process DNS cache/pools, active connections and VPN routes are reset/restarted.
 3. **Network change detection.** With the `platform` feature the service polls the platform
    network snapshot monitor (read-only interface/route queries) every 5 s and resets engine

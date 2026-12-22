@@ -85,9 +85,13 @@ All state files (`sysproxy.ini`, `sysproxy-ownership.json`, `dns-journal.json`,
   `activated`, `activated-pending-reboot`, `failed`);
 * `NETransparentProxyProvider` subclass with `startProxy` rule configuration
   (TCP/UDP outbound), flow source-app filtering, typed `handleAppMessage` IPC,
-  and TCP SOCKS relay over BSD sockets; captured UDP flows currently fail closed
-  (opened then closed) instead of being relayed — no direct leak is claimed, and
-  UDP relay remains a missing acceptance case;
+  TCP SOCKS relay over BSD sockets, and real UDP relay via SOCKS5 UDP ASSOCIATE
+  over `SocksUdpAssociation` (IPv4/IPv6 endpoints, RFC 1928 framing, bounded
+  batches/datagram size, 120 s idle timeout, control-connection liveness).
+  `FlowTracker` bounds active TCP/UDP flows (default 1024), records rejected
+  flows and cancels/closes every active flow on `stopProxy` shutdown. The core
+  UDP association is exercised against loopback SOCKS mocks (IPv4 and IPv6 where
+  available); the native NetworkExtension path remains compile-only;
 * `OSSystemExtensionRequest` activation delegate that records approval, completion,
   reboot-required and full domain/code errors without claiming approval prematurely;
 * bundle helpers `netext_info_plist`, `netext_entitlements_plist`,
@@ -101,7 +105,11 @@ service and per-app routing still fail closed with specific status/errors.
 ## Installer hardening
 
 * Rejects symlinked ancestors before chmod/copy/uninstall for root, config dir,
-  parent dirs, source binary, extension bundle and uninstall targets.
+  parent dirs, source binary, extension bundle and uninstall targets. macOS
+  allows only the verified Apple root-owned `/var -> private/var` and
+  `/tmp -> private/tmp` root aliases (so `/var/folders/...` config dirs and
+  `/tmp` work); every other symlink, including nested `var`/`tmp` symlinks, is
+  still rejected.
 * Requires strict current-user ownership of root/config/state/journal/targets
   (installer and startup manager), and validates backup/stage journal directories
   stay as direct children of the target root.

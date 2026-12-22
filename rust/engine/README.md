@@ -30,6 +30,49 @@ CARGO_BUILD_JOBS=3 cargo test --tests -- --test-threads=1
 CARGO_BUILD_JOBS=3 cargo build
 ```
 
+### Optional REALITY Xray interop matrix
+
+`tests/reality_xray_interop.rs` is environment-selected and is a no-op when
+the variables are unset. Point it at local reference binaries; paths may be
+relative to `rust/engine` or absolute:
+
+```bash
+XRAY_BIN_26_7_11=target/test-oracles/xray-26.7.11 \
+XRAY_BIN_26_7_28=target/test-oracles/xray-26.7.28 \
+XRAY_BIN_26_9_9=target/test-oracles/xray-26.9.9 \
+CARGO_BUILD_JOBS=3 cargo test --test reality_xray_interop -- --test-threads=1
+```
+
+Each configured binary runs all three VLESS transports (`tcp`, `grpc`,
+`xhttp`) against a loopback Xray VLESS/REALITY inbound with a synthetic UUID,
+X25519 keypair and short ID, a loopback TLS fallback destination and a
+loopback echo target. Temporary configs/logs stay under `target/test-tmp/`;
+the tests do not download, bundle or execute anything else, never use real
+keys or external endpoints, and redact the synthetic private key from failure
+output. `reality_xray_bad_short_id_rejected` checks all configured
+binaries/transports, and `reality_xray_old_client_version_rejected` checks the
+`26.7.11` minimum-client-version boundary.
+
+R7 compatibility findings:
+
+* `shaped-rustls` `FixedX25519KeyShare` requires the `aws_lc_rs` feature and
+  the `aws_lc_rs` provider. With the previous `ring` provider REALITY
+  handshakes failed with `tls: unexpected error: fixed X25519 key share
+  requires the aws_lc_rs feature`.
+* The REALITY ClientHello offers `X25519MLKEM768` and `X25519` key shares
+  with the same fixed X25519 component. `src/tls.rs` rebuilds the provider
+  `kx_groups` from the direct `aws_lc_rs::kx_group` re-exports so
+  `shaped-rustls`'s pointer-identity check takes its real ML-KEM +
+  fixed-X25519 path. Xray 26.7.11/26.7.28 and 26.9.9 accept the resulting
+  ClientHello; 26.9.9 requires the hybrid share to be present.
+* Xray's REALITY server may omit ALPN for gRPC/XHTTP. The gRPC and XHTTP h2
+  paths accept an absent ALPN or `h2` and still reject an explicit non-`h2`
+  ALPN; ordinary TLS still requires `h2` for h2 transports.
+* The first connection to a fresh Xray REALITY server can wait about five
+  seconds while Xray probes post-handshake record lengths against its
+  fallback destination; this is server-side test-oracle behavior, not an
+  engine stall.
+
 ## Native implementation / evidence matrix
 
 | Area | Native implementation | Local test evidence | Missing acceptance / fail-closed |
@@ -46,7 +89,7 @@ CARGO_BUILD_JOBS=3 cargo build
 | Hysteria2 | `rsteria2` QUIC/H3 client, TCP + UDP, Salamander/obfs, bandwidth/SNI/insecure | `hysteria2_tcp_and_udp_interop` | Server must enable UDP relay for `connect_udp`; otherwise Unsupported explicitly |
 | TUIC | Native `quinn` v5 client, auth, TCP stream, native QUIC datagram UDP and UDP-over-stream fragmentation, heartbeat | `tuic_tcp_and_udp_interop` | QUIC datagram unavailable in native mode fails Unsupported explicitly |
 | WireGuard | Native data plane: `boringtun` Noise/WireGuard state machine + `smoltcp` medium-IP userspace stack; parses PrivateKey/Address/MTU/ListenPort/DNS/Peer PublicKey/PresharedKey/Endpoint/AllowedIPs/PersistentKeepalive; longest-prefix peer routing, inbound source AllowedIPs checks, DNS A/AAAA through tunnel (hickory-proto), endpoint DNS bootstrap, authenticated endpoint roaming, profile endpoint change via runtime key, generation+reset hook clearing cached runtimes, ListenPort socket binding, MTU caps inner segmentation, TCP/UDP bridging to `Stream`/`Datagram` | `wireguard_tcp_udp_dns_interop_with_synthetic_peer` (TCP large payload, UDP, DNS-resolved TCP/UDP, MTU), `wireguard_multiple_peers_longest_prefix_endpoint_and_reset`, `wireguard_endpoint_roaming_uses_authenticated_source`, `wireguard_profile_fields_listen_port_keepalive_default_allowed_ips`, `wireguard_allowed_ips_and_dns_fail_closed`, `wireguard_profile_validation_errors` | Synthetic `boringtun`+`smoltcp` loopback peer tests only; live upstream peer matrix not run. No OS TUN/NIC/sidecar. No IPv4 fragmentation support in inner stack (smoltcp `proto-ipv4-fragmentation` disabled); DNS uses A when IPv4 Address is configured, else AAAA |
-| Transports | TCP/TLS (shaped-rustls; upstream rustls for QUIC servers), REALITY client seal/verify, WS, HTTP/1.1, HTTP/2, gRPC bounded pool (default 2, explicit 1..4), XHTTP HTTP/1.1 + h2 | `tls::tests::*`, `vless_tcp_tls_ws_grpc_http1_http2_interop`, `grpc_pool_bounds_connections_and_resets_on_network_change`, `xhttp_*_interop`, `xhttp_settings_fail_closed_for_unsupported_placements` | REALITY live server matrix not run (seal/verifier unit-tested against Go algorithm; local TLS downgrade rejected); XHTTP HTTP/3 (`alpn=h3`), `tokenish` padding, non-path session/seq placement and non-body uplink placement fail closed explicitly |
+| Transports | TCP/TLS (shaped-rustls with aws-lc-rs; upstream rustls for QUIC servers), REALITY client seal/verify with fixed X25519 + X25519MLKEM768 ClientHello, WS, HTTP/1.1, HTTP/2, gRPC bounded pool (default 2, explicit 1..4), XHTTP HTTP/1.1 + h2 | `tls::tests::*`, `vless_tcp_tls_ws_grpc_http1_http2_interop`, `grpc_pool_bounds_connections_and_resets_on_network_change`, `xhttp_*_interop`, `xhttp_settings_fail_closed_for_unsupported_placements`, env-selected `reality_xray_26_7_11_tcp_grpc_xhttp`, `reality_xray_26_7_28_tcp_grpc_xhttp`, `reality_xray_26_9_9_tcp_grpc_xhttp`, `reality_xray_bad_short_id_rejected`, `reality_xray_old_client_version_rejected` | REALITY oracle matrix is optional (runs only when `XRAY_BIN_*` is set; no bundled binaries/live external endpoints); local TLS downgrade rejected; XHTTP HTTP/3 (`alpn=h3`), `tokenish` padding, non-path session/seq placement and non-body uplink placement fail closed explicitly |
 | URLTest / Egress | `src/urltest.rs`, `src/egress.rs`: HTTP probes through proxy, timeout and <1ms clamp, tolerance, manual pin, stale-generation rejection | `urltest_probe_success_through_local_vless_and_timeout_distinguished`, `urltest_tolerance_manual_and_stale_generation`, `clamp_latency_rules` | Probe failure never selects/false-falls back to direct; `egress_selection_never_falls_back_to_direct` |
 | Network reset hooks | `src/network.rs`: monotonic generation, DNS cache clear, reset hook dispatch, broadcast events; gRPC pool and WireGuard registry scoped by generation | `stale_network_generation_rejects_inflight`, `grpc_pool_bounds_connections_and_resets_on_network_change`, `wireguard_multiple_peers_longest_prefix_endpoint_and_reset` | Stale in-flight connection attempts return `Interrupted` "network changed during connection attempt" |
 
@@ -60,9 +103,10 @@ reported by `capability_report()`:
 3. Shadowsocks SIP003 plugins (no external plugin process).
 4. XHTTP HTTP/3 (`alpn=h3`), `xPaddingMethod=tokenish`, non-default
    session/seq placement and non-body `uplinkDataPlacement`.
-5. REALITY live server interop matrix (client cryptographic seal/verify is
-   unit-tested; no local Xray reference is available under loopback-only test
-   rules).
+5. Live external REALITY endpoint matrix (optional loopback-only Xray
+   26.7.11/26.7.28/26.9.9 `tcp`/`grpc`/`xhttp` oracle tests exist when
+   `XRAY_BIN_*` is set; no binaries are bundled and no external endpoints are
+   contacted).
 
 WireGuard data transfer, AnyTLS UDP/UoT v2 Datagram mode, VLESS XTLS Vision
 (TCP) and Hysteria v1 xplus obfuscation are implemented and covered by local

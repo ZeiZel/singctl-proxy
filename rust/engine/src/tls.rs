@@ -19,19 +19,31 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{
-    ClientHelloContext, ClientHelloCustomizer, ClientHelloPlan, ClientHelloSessionId,
-    FinalizesClientHello, FixedX25519KeyShare,
+    ClientHelloContext, ClientHelloCustomizer, ClientHelloKeySharePlan, ClientHelloPlan,
+    ClientHelloSessionId, ClientHelloSupportedGroups, FinalizesClientHello, FixedX25519KeyShare,
 };
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
-    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, SignatureScheme,
+    ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError, NamedGroup,
+    SignatureScheme,
 };
 use sha2::{Digest, Sha256, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    // shaped-rustls implements FixedX25519KeyShare for the aws-lc-rs provider.
+    // Rebuild kx_groups from the direct re-exports: shaped-rustls compares the
+    // hybrid group by fat-pointer identity, and default_provider's static
+    // array carries a differently coerced vtable metadata pointer.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+    ];
+    Arc::new(provider)
 }
 
 fn io_tls(e: TlsError) -> io::Error {
@@ -693,6 +705,21 @@ pub async fn connect_reality<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>
         .with_session_id(
             ClientHelloSessionId::try_from(vec![0u8; 32])
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+        )
+        // Offer the modern hybrid share and the plain X25519 share with the
+        // same fixed X25519 component. Xray REALITY servers select plain
+        // X25519 whenever advertised, while newer reference servers require
+        // the hybrid entry to be present in the ClientHello.
+        .with_supported_groups(
+            ClientHelloSupportedGroups::try_from(vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+            ])
+            .map_err(io_tls)?,
+        )
+        .with_key_share_plan(
+            ClientHelloKeySharePlan::try_from(vec![NamedGroup::X25519MLKEM768, NamedGroup::X25519])
+                .map_err(io_tls)?,
         )
         .with_fixed_x25519(FixedX25519KeyShare::new(private_key))
         .with_finalizer(Arc::new(RealityFinalizer {

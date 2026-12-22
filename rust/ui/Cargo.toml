@@ -37,3 +37,6 @@ gpui-macros = { path = "vendor/gpui-macros" }
 # gpui 0.3.0 uses `std::mem::DropGuard` (stable in Rust 1.100). The vendored
 # copy replaces that one guard with an equivalent local Drop implementation.
 gpui = { path = "vendor/gpui" }
+# gpui_platform_linux 0.3.0 calls unstable `str::trim_prefix` in Linux GPU hint
+# parsing; the vendored copy uses the stable equivalent on Rust 1.99.
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

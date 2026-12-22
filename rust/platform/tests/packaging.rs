@@ -440,3 +440,108 @@ fn stage_netext_bundle_script_builds_verifiable_unsigned_bundle() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn shell_scripts_allow_only_verified_macos_root_aliases() {
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("packaging/lib.sh");
+    // Read-only alias checks (no filesystem writes outside temp fixtures).
+    let script = format!(
+        "set -euo pipefail; . '{}'; reject_symlink_components /tmp; reject_symlink_components /var",
+        lib.display()
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(&script)
+        .output()
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(
+            out.status.success(),
+            "macOS root aliases must be allowed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Nested alias-named symlink under a temp fixture still rejected.
+        let tmp = support::TempDir::new("shell-alias");
+        let target = tmp.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let fake_var = tmp.join("var");
+        std::os::unix::fs::symlink(&target, &fake_var).unwrap();
+        let script = format!(
+            "set -euo pipefail; . '{}'; reject_symlink_components '{}'",
+            lib.display(),
+            fake_var.display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing symlinked path component"));
+
+        // /var/folders/... alias temp fixture works with the shell installer.
+        let canon = std::fs::canonicalize(tmp.path()).unwrap();
+        if let Some(rest) = canon.to_str().and_then(|s| s.strip_prefix("/private/var")) {
+            let alias_root = Path::new("/var").join(rest.trim_start_matches('/'));
+            let src = support::TempDir::new("shell-alias-src");
+            let src_bin = src.join("singctl");
+            std::fs::write(&src_bin, b"alias-shell-binary").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // /var alias path must be accepted; install root is the fixture.
+            run_script(
+                "install-linux.sh",
+                &[
+                    "--root",
+                    alias_root.to_str().unwrap(),
+                    "--source",
+                    src_bin.to_str().unwrap(),
+                ],
+            );
+            assert_eq!(
+                std::fs::read(canon.join(".local/bin/singctl")).unwrap(),
+                b"alias-shell-binary"
+            );
+            run_script(
+                "install-linux.sh",
+                &["--root", alias_root.to_str().unwrap(), "--uninstall"],
+            );
+            assert!(!canon.join(".local/bin/singctl").exists());
+        }
+        // A symlinked /var/folders parent created in temp is still rejected.
+        let tmp2 = support::TempDir::new("shell-alias2");
+        let real_target = tmp2.join("real");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let link_parent = tmp2.join("link-parent");
+        std::os::unix::fs::symlink(&real_target, &link_parent).unwrap();
+        let script = format!(
+            "set -euo pipefail; . '{}'; reject_symlink_components '{}'",
+            lib.display(),
+            link_parent.join("root").display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    } else {
+        // Non-macOS must not special-case those names.
+        let tmp = support::TempDir::new("shell-alias-nonmac");
+        let target = tmp.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let fake_tmp = tmp.join("tmp");
+        std::os::unix::fs::symlink(&target, &fake_tmp).unwrap();
+        let script = format!(
+            "set -euo pipefail; . '{}'; reject_symlink_components '{}'",
+            lib.display(),
+            fake_tmp.display()
+        );
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+    }
+}

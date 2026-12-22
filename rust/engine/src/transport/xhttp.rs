@@ -281,11 +281,12 @@ impl Dialer {
             )
             .await?;
             if self.version_is_h2
-                && stream.alpn_protocol().map(|p| p.to_vec()).as_deref() != Some(b"h2".as_slice())
+                && let Some(proto) = stream.alpn_protocol()
+                && proto != b"h2"
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "xhttp: REALITY server did not negotiate h2 ALPN",
+                    "xhttp: REALITY server negotiated non-h2 ALPN",
                 ));
             }
             Ok(Box::new(stream))
@@ -300,11 +301,12 @@ impl Dialer {
             )
             .await?;
             if self.version_is_h2
-                && stream.alpn_protocol().map(|p| p.to_vec()).as_deref() != Some(b"h2".as_slice())
+                && let Some(proto) = stream.alpn_protocol()
+                && proto != b"h2"
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "xhttp: server did not negotiate h2 ALPN",
+                    "xhttp: server negotiated non-h2 ALPN",
                 ));
             }
             Ok(Box::new(stream))

@@ -2,11 +2,16 @@
 //! (`singctl-netext`, packaged inside
 //! `Singctl.app/Contents/Library/SystemExtensions/com.singctl.proxy.netext.systemextension`).
 //!
-//! All policy, framing, IPC and config validation live in `netext_core` and are
-//! unit-tested on any host. The Objective-C/NetworkExtension adapter below is
-//! compile-only on macOS: this project does not sign, install, activate or run
-//! the extension in tests. No per-app traffic coverage is claimed without an
-//! approved signed bundle on a test Mac/VM.
+//! Policy, framing, IPC, bounded-flow tracking, SOCKS5 TCP/UDP clients and the
+//! activation state machine live in `netext_core` and are unit-tested on any
+//! host. The Objective-C/NetworkExtension adapter below is compile-only on
+//! macOS: this project does not sign, install, activate or run the extension in
+//! tests. No per-app traffic coverage is claimed without an approved signed
+//! bundle on a test Mac/VM.
+//!
+//! TCP flows are relayed over a SOCKS5 CONNECT; UDP flows use a real SOCKS5 UDP
+//! ASSOCIATE with RFC 1928 framing, IPv4/IPv6 endpoints and bounded batches.
+//! Both relay paths are bounded by `FlowTracker` and cancelled on `stopProxy`.
 
 use crate::neetext::ExtensionConfig;
 use crate::netext_core::{ProviderRuntime, handle_provider_ipc};
@@ -25,7 +30,10 @@ mod imp {
     #![allow(deprecated)]
     use super::*;
     use crate::neetext::default_app_group_config_path;
-    use crate::netext_core::{socks5, validate_bundle_id};
+    use crate::netext_core::{
+        FlowTracker, MAX_UDP_DATAGRAM_SIZE, MAX_UDP_DATAGRAMS_PER_BATCH, SocksUdpAssociation,
+        UDP_IDLE_TIMEOUT, socks5, validate_bundle_id,
+    };
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool};
@@ -34,15 +42,16 @@ mod imp {
     use objc2_network_extension::{
         NEAppProxyFlow, NEAppProxyTCPFlow, NEAppProxyUDPFlow, NENetworkRule, NENetworkRuleProtocol,
         NEProvider, NEProviderStopReason, NETrafficDirection, NETransparentProxyNetworkSettings,
-        NETransparentProxyProvider, NETunnelProviderProtocol, NWHostEndpoint,
+        NETransparentProxyProvider, NETunnelProviderProtocol, NWEndpoint, NWHostEndpoint,
     };
+    use std::collections::HashMap;
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{Shutdown, TcpStream, ToSocketAddrs};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct NativeState {
         runtime: Arc<Mutex<ProviderRuntime>>,
@@ -65,12 +74,24 @@ mod imp {
         })
     }
 
+    fn flow_tracker() -> &'static Mutex<FlowTracker> {
+        static TRACKER: OnceLock<Mutex<FlowTracker>> = OnceLock::new();
+        TRACKER.get_or_init(|| Mutex::new(FlowTracker::default_limits()))
+    }
+
     fn default_config_path() -> Option<PathBuf> {
         std::env::var_os("HOME").map(|h| default_app_group_config_path(Path::new(&h)))
     }
 
     fn nsstring_to_string(value: &NSString) -> String {
         unsafe { objc2::rc::autoreleasepool(|pool| value.to_str(pool).to_string()) }
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
     }
 
     fn dictionary_config(
@@ -144,8 +165,7 @@ mod imp {
             .map_err(|e| format!("read provider config {}: {e}", path.display()))?;
         let cfg: ExtensionConfig = serde_json::from_slice(&data)
             .map_err(|e| format!("invalid provider config JSON: {e}"))?;
-        let rt = ProviderRuntime::new(cfg.clone())?;
-        let _ = rt;
+        let _ = ProviderRuntime::new(cfg.clone())?;
         Ok(cfg)
     }
 
@@ -201,6 +221,14 @@ mod imp {
         load_config_file(&path)
     }
 
+    fn record_error(message: &str) {
+        if let Ok(st) = state().lock()
+            && let Ok(mut rt) = st.runtime.lock()
+        {
+            rt.last_error = Some(message.to_string());
+        }
+    }
+
     unsafe fn flow_error(ptr: *mut NSError) -> Option<String> {
         if ptr.is_null() {
             None
@@ -218,6 +246,80 @@ mod imp {
     struct SendFlow<T>(Retained<T>);
     unsafe impl<T> Send for SendFlow<T> {}
     unsafe impl<T> Sync for SendFlow<T> {}
+    impl<T> SendFlow<T> {
+        fn into_inner(self) -> Retained<T> {
+            self.0
+        }
+    }
+
+    enum CancelHandle {
+        Tcp(SendFlow<NEAppProxyTCPFlow>),
+        Udp(SendFlow<NEAppProxyUDPFlow>),
+    }
+
+    impl CancelHandle {
+        fn close(&self) {
+            match self {
+                CancelHandle::Tcp(flow) => unsafe {
+                    flow.0.closeReadWithError(None);
+                    flow.0.closeWriteWithError(None);
+                },
+                CancelHandle::Udp(flow) => unsafe {
+                    flow.0.closeReadWithError(None);
+                    flow.0.closeWriteWithError(None);
+                },
+            }
+        }
+    }
+
+    fn active_handles() -> &'static Mutex<HashMap<u64, CancelHandle>> {
+        static HANDLES: OnceLock<Mutex<HashMap<u64, CancelHandle>>> = OnceLock::new();
+        HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn register_handle(id: u64, handle: CancelHandle) {
+        active_handles().lock().unwrap().insert(id, handle);
+    }
+
+    fn finish_flow(id: u64) {
+        active_handles().lock().unwrap().remove(&id);
+        flow_tracker().lock().unwrap().release(id);
+    }
+
+    fn shutdown_flows() -> usize {
+        let cancelled = flow_tracker().lock().unwrap().begin_shutdown();
+        let handles: Vec<CancelHandle> = {
+            let mut map = active_handles().lock().unwrap();
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for handle in &handles {
+            handle.close();
+        }
+        cancelled.len().max(handles.len())
+    }
+
+    fn connect_socks_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, String> {
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve SOCKS proxy {host}:{port}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!(
+                "SOCKS proxy {host}:{port} resolved to no addresses"
+            ));
+        }
+        let mut last = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(s) => return Ok(s),
+                Err(e) => last = Some(format!("{addr}: {e}")),
+            }
+        }
+        Err(format!(
+            "connect SOCKS proxy {host}:{port}: {}",
+            last.unwrap_or_else(|| "failed".to_string())
+        ))
+    }
 
     struct TcpBridge {
         flow: SendFlow<NEAppProxyTCPFlow>,
@@ -289,135 +391,382 @@ mod imp {
         }
     }
 
-    fn relay_tcp(flow: Retained<NEAppProxyTCPFlow>, host: String, port: u16, cfg: ExtensionConfig) {
-        let bridge = Arc::new(TcpBridge {
-            flow: SendFlow(flow),
-        });
-        let target = format!("{}:{}", cfg.socks_host, cfg.socks_port);
-        let worker = {
-            let bridge = bridge.clone();
-            move || {
-                if let Err(e) = bridge.open() {
-                    let _ = e;
-                    bridge.close();
-                    return;
-                }
-                let mut stream = match TcpStream::connect(&target) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        bridge.close();
-                        return;
-                    }
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-                let handshake = (|| -> Result<(), String> {
-                    stream
-                        .write_all(&socks5::GREETING)
-                        .map_err(|e| e.to_string())?;
-                    let mut choice = [0u8; 2];
-                    stream.read_exact(&mut choice).map_err(|e| e.to_string())?;
-                    if !socks5::parse_method_choice(&choice) {
-                        return Err("socks method rejected".into());
-                    }
-                    let req = socks5::connect_request(&host, port)
-                        .ok_or_else(|| "hostname too long".to_string())?;
-                    stream.write_all(&req).map_err(|e| e.to_string())?;
-                    let mut head = [0u8; 4];
-                    stream.read_exact(&mut head).map_err(|e| e.to_string())?;
-                    match socks5::connect_reply_extra_length(&head) {
-                        socks5::ConnectReplyNext::Failed => Err("socks connect failed".into()),
-                        socks5::ConnectReplyNext::Fixed(n) => {
-                            let mut rest = vec![0u8; n];
-                            stream.read_exact(&mut rest).map_err(|e| e.to_string())?;
-                            Ok(())
-                        }
-                        socks5::ConnectReplyNext::DomainLengthByte => {
-                            let mut len = [0u8; 1];
-                            stream.read_exact(&mut len).map_err(|e| e.to_string())?;
-                            let mut rest = vec![0u8; len[0] as usize + 2];
-                            stream.read_exact(&mut rest).map_err(|e| e.to_string())?;
-                            Ok(())
-                        }
-                    }
-                })();
-                if handshake.is_err() {
-                    bridge.close();
-                    return;
-                }
-                let _ = stream.set_read_timeout(None);
-                let _ = stream.set_write_timeout(None);
-                let mut writer = match stream.try_clone() {
-                    Ok(s) => s,
-                    Err(_) => {
-                        bridge.close();
-                        return;
-                    }
-                };
-                let done = Arc::new(AtomicBool::new(false));
-                let reader_bridge = bridge.clone();
-                let reader_done = done.clone();
-                let reader = std::thread::spawn(move || {
-                    loop {
-                        match reader_bridge.read() {
-                            Ok(data) if data.is_empty() => {
-                                let _ = writer.shutdown(std::net::Shutdown::Write);
-                                break;
-                            }
-                            Ok(data) => {
-                                if writer.write_all(&data).is_err() {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    reader_done.store(true, Ordering::SeqCst);
-                    reader_bridge.close();
-                });
-                let mut buf = [0u8; 64 * 1024];
-                loop {
-                    match stream.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if bridge.write(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                bridge.close();
-                let _ = reader.join();
-            }
-        };
-        if std::thread::Builder::new()
-            .name("singctl-netext-tcp".to_string())
-            .spawn(worker)
-            .is_err()
-        {
-            bridge.close();
+    impl Drop for TcpBridge {
+        fn drop(&mut self) {
+            self.close();
         }
     }
 
-    fn relay_udp_fail_closed(flow: Retained<NEAppProxyUDPFlow>) {
-        // UDP Internet relay is not yet enabled in this native target. The
-        // flow is still captured (never leaked direct): open then close with
-        // an explicit failure outcome so UDP/QUIC fails closed instead of
-        // bypassing the proxy. This is reported as an acceptance gap.
-        let (tx, rx) = mpsc::channel();
-        let block = RcBlock::new(move |err: *mut NSError| {
-            let _ = tx.send(unsafe { flow_error(err) });
+    fn run_tcp_relay(
+        flow: Retained<NEAppProxyTCPFlow>,
+        host: String,
+        port: u16,
+        cfg: ExtensionConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let bridge = Arc::new(TcpBridge {
+            flow: SendFlow(flow),
         });
-        unsafe {
-            flow.openWithLocalEndpoint_completionHandler(None, &block);
+        let stop = Arc::new(AtomicBool::new(false));
+        if cancel.load(Ordering::SeqCst) {
+            bridge.close();
+            return Ok(());
         }
-        let opened = rx.recv_timeout(Duration::from_secs(5));
-        if opened.is_ok() {
-            unsafe {
-                flow.closeReadWithError(None);
-                flow.closeWriteWithError(None);
+        bridge.open()?;
+        if cancel.load(Ordering::SeqCst) {
+            bridge.close();
+            return Ok(());
+        }
+        let mut stream =
+            connect_socks_tcp(&cfg.socks_host, cfg.socks_port, Duration::from_secs(10))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let handshake = (|| -> Result<(), String> {
+            stream
+                .write_all(&socks5::GREETING)
+                .map_err(|e| format!("SOCKS greeting write: {e}"))?;
+            let mut choice = [0u8; 2];
+            stream
+                .read_exact(&mut choice)
+                .map_err(|e| format!("SOCKS method reply: {e}"))?;
+            if !socks5::parse_method_choice(&choice) {
+                return Err("SOCKS server rejected no-auth method".to_string());
             }
+            let req = socks5::connect_request(&host, port)
+                .ok_or_else(|| "destination hostname exceeds 255 bytes".to_string())?;
+            stream
+                .write_all(&req)
+                .map_err(|e| format!("SOCKS CONNECT write: {e}"))?;
+            let mut head = [0u8; 4];
+            stream
+                .read_exact(&mut head)
+                .map_err(|e| format!("SOCKS CONNECT reply header: {e}"))?;
+            match socks5::connect_reply_extra_length(&head) {
+                socks5::ConnectReplyNext::Failed => {
+                    Err("SOCKS CONNECT rejected or bad ATYP".to_string())
+                }
+                socks5::ConnectReplyNext::Fixed(n) => {
+                    let mut rest = vec![0u8; n];
+                    stream
+                        .read_exact(&mut rest)
+                        .map_err(|e| format!("SOCKS CONNECT reply body: {e}"))?;
+                    Ok(())
+                }
+                socks5::ConnectReplyNext::DomainLengthByte => {
+                    let mut len = [0u8; 1];
+                    stream
+                        .read_exact(&mut len)
+                        .map_err(|e| format!("SOCKS CONNECT domain length: {e}"))?;
+                    let mut rest = vec![0u8; len[0] as usize + 2];
+                    stream
+                        .read_exact(&mut rest)
+                        .map_err(|e| format!("SOCKS CONNECT domain body: {e}"))?;
+                    Ok(())
+                }
+            }
+        })();
+        if let Err(e) = handshake {
+            bridge.close();
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            return Err(e);
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+        let _ = stream.set_write_timeout(None);
+        let mut writer = stream
+            .try_clone()
+            .map_err(|e| format!("clone SOCKS stream: {e}"))?;
+        let reader_bridge = bridge.clone();
+        let reader_stop = stop.clone();
+        let reader_cancel = cancel.clone();
+        let reader = std::thread::spawn(move || {
+            loop {
+                if reader_stop.load(Ordering::SeqCst) || reader_cancel.load(Ordering::SeqCst) {
+                    break;
+                }
+                match reader_bridge.read() {
+                    Ok(data) if data.is_empty() => {
+                        let _ = writer.shutdown(Shutdown::Write);
+                        break;
+                    }
+                    Ok(data) => {
+                        if writer.write_all(&data).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let mut buf = [0u8; 64 * 1024];
+        let mut outcome: Result<(), String> = Ok(());
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if bridge.write(buf[..n].to_vec()).is_err() {
+                        if !cancel.load(Ordering::SeqCst) {
+                            outcome = Err("proxy-to-flow write failed".to_string());
+                        }
+                        break;
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    if !cancel.load(Ordering::SeqCst) {
+                        outcome = Err(format!("SOCKS upstream read: {e}"));
+                    }
+                    break;
+                }
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        bridge.close();
+        let _ = reader.join();
+        if cancel.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            outcome
+        }
+    }
+
+    struct UdpBridge {
+        flow: SendFlow<NEAppProxyUDPFlow>,
+    }
+
+    impl UdpBridge {
+        fn open(&self) -> Result<(), String> {
+            let (tx, rx) = mpsc::channel();
+            let block = RcBlock::new(move |err: *mut NSError| {
+                let res = match unsafe { flow_error(err) } {
+                    None => Ok(()),
+                    Some(e) => Err(format!("UDP flow.open failed: {e}")),
+                };
+                let _ = tx.send(res);
+            });
+            unsafe {
+                self.flow
+                    .0
+                    .openWithLocalEndpoint_completionHandler(None, &block);
+            }
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "UDP flow.open timed out".to_string())?
+        }
+
+        fn read_batch(&self) -> Result<Vec<(Vec<u8>, String, u16)>, String> {
+            let (tx, rx) = mpsc::channel();
+            let block = RcBlock::new(
+                move |datagrams: *mut NSArray<NSData>,
+                      endpoints: *mut NSArray<NWEndpoint>,
+                      err: *mut NSError| {
+                    let res = (|| -> Result<Vec<(Vec<u8>, String, u16)>, String> {
+                        if let Some(e) = unsafe { flow_error(err) } {
+                            return Err(format!("UDP flow read error: {e}"));
+                        }
+                        if datagrams.is_null() || endpoints.is_null() {
+                            return Ok(Vec::new());
+                        }
+                        let datas: &NSArray<NSData> = unsafe { &*datagrams };
+                        let eps: &NSArray<NWEndpoint> = unsafe { &*endpoints };
+                        let count = datas.count();
+                        if count != eps.count() {
+                            return Err("UDP flow read returned mismatched arrays".to_string());
+                        }
+                        if count > MAX_UDP_DATAGRAMS_PER_BATCH {
+                            return Err(format!(
+                                "UDP flow read batch {count} exceeds limit {MAX_UDP_DATAGRAMS_PER_BATCH}"
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(count);
+                        for i in 0..count {
+                            let data = datas.objectAtIndex(i);
+                            let endpoint = eps.objectAtIndex(i);
+                            let Some(host_ep) = endpoint.downcast_ref::<NWHostEndpoint>() else {
+                                // Unframeable (e.g. Bonjour) endpoint: drop that
+                                // datagram and keep the association alive.
+                                continue;
+                            };
+                            let host_ns = unsafe { host_ep.hostname() };
+                            let port_ns = unsafe { host_ep.port() };
+                            let host = nsstring_to_string(&host_ns);
+                            let Ok(port) = nsstring_to_string(&port_ns).parse::<u16>() else {
+                                continue;
+                            };
+                            if host.is_empty() || port == 0 {
+                                continue;
+                            }
+                            let payload: Vec<u8> = data.iter().collect();
+                            if payload.len() > MAX_UDP_DATAGRAM_SIZE {
+                                return Err(format!(
+                                    "UDP flow datagram of {} bytes exceeds limit",
+                                    payload.len()
+                                ));
+                            }
+                            out.push((payload, host, port));
+                        }
+                        Ok(out)
+                    })();
+                    let _ = tx.send(res);
+                },
+            );
+            unsafe {
+                self.flow.0.readDatagramsWithCompletionHandler(&block);
+            }
+            rx.recv()
+                .map_err(|_| "UDP read callback channel closed".to_string())?
+        }
+
+        fn write_batch(&self, items: &[(Vec<u8>, String, u16)]) -> Result<(), String> {
+            if items.is_empty() {
+                return Ok(());
+            }
+            if items.len() > MAX_UDP_DATAGRAMS_PER_BATCH {
+                return Err(format!(
+                    "UDP write batch of {} exceeds limit {MAX_UDP_DATAGRAMS_PER_BATCH}",
+                    items.len()
+                ));
+            }
+            let mut datas: Vec<Retained<NSData>> = Vec::with_capacity(items.len());
+            let mut eps: Vec<Retained<NWEndpoint>> = Vec::with_capacity(items.len());
+            for (payload, host, port) in items {
+                if payload.len() > MAX_UDP_DATAGRAM_SIZE {
+                    return Err("UDP payload exceeds datagram limit".to_string());
+                }
+                datas.push(NSData::from_vec(payload.clone()));
+                let host_ns = NSString::from_str(host);
+                let port_ns = NSString::from_str(&port.to_string());
+                let ep = unsafe { NWHostEndpoint::endpointWithHostname_port(&host_ns, &port_ns) };
+                eps.push(unsafe { Retained::cast_unchecked(ep) });
+            }
+            let datagrams: Retained<NSArray<NSData>> = NSArray::from_retained_slice(&datas);
+            let endpoints: Retained<NSArray<NWEndpoint>> = NSArray::from_retained_slice(&eps);
+            let (tx, rx) = mpsc::channel();
+            let block = RcBlock::new(move |err: *mut NSError| {
+                let res = match unsafe { flow_error(err) } {
+                    None => Ok(()),
+                    Some(e) => Err(format!("UDP flow write error: {e}")),
+                };
+                let _ = tx.send(res);
+            });
+            unsafe {
+                self.flow
+                    .0
+                    .writeDatagrams_sentByEndpoints_completionHandler(
+                        &datagrams, &endpoints, &block,
+                    );
+            }
+            rx.recv()
+                .map_err(|_| "UDP write callback channel closed".to_string())?
+        }
+
+        fn close(&self) {
+            unsafe {
+                self.flow.0.closeReadWithError(None);
+                self.flow.0.closeWriteWithError(None);
+            }
+        }
+    }
+
+    impl Drop for UdpBridge {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    fn run_udp_relay(
+        flow: Retained<NEAppProxyUDPFlow>,
+        cfg: ExtensionConfig,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let bridge = Arc::new(UdpBridge {
+            flow: SendFlow(flow),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        if cancel.load(Ordering::SeqCst) {
+            bridge.close();
+            return Ok(());
+        }
+        bridge.open()?;
+        if cancel.load(Ordering::SeqCst) {
+            bridge.close();
+            return Ok(());
+        }
+        let assoc = Arc::new(SocksUdpAssociation::connect(
+            &cfg.socks_host,
+            cfg.socks_port,
+        )?);
+        let last_activity = Arc::new(AtomicU64::new(now_secs()));
+        let up_bridge = bridge.clone();
+        let up_assoc = assoc.clone();
+        let up_stop = stop.clone();
+        let up_cancel = cancel.clone();
+        let up_last = last_activity.clone();
+        let upstream = std::thread::spawn(move || -> Result<(), String> {
+            let outcome = (|| -> Result<(), String> {
+                loop {
+                    if up_stop.load(Ordering::SeqCst) || up_cancel.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    if up_assoc.control_closed() {
+                        return Err("SOCKS5 UDP control connection closed".to_string());
+                    }
+                    let now = now_secs();
+                    let last = up_last.load(Ordering::SeqCst);
+                    if now.saturating_sub(last) >= UDP_IDLE_TIMEOUT.as_secs() {
+                        return Err("SOCKS5 UDP association idle timeout".to_string());
+                    }
+                    if let Some(d) = up_assoc.recv_datagram_timeout(Duration::from_millis(200))? {
+                        up_last.store(now, Ordering::SeqCst);
+                        up_bridge.write_batch(&[(d.payload, d.host, d.port)])?;
+                    }
+                }
+            })();
+            if outcome.is_err() {
+                up_stop.store(true, Ordering::SeqCst);
+                up_bridge.close();
+            }
+            outcome
+        });
+
+        let outcome = (|| -> Result<(), String> {
+            loop {
+                if cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let batch = bridge.read_batch()?;
+                if batch.is_empty() {
+                    // Empty batch: app side is done with this flow.
+                    return Ok(());
+                }
+                last_activity.store(now_secs(), Ordering::SeqCst);
+                for (payload, host, port) in batch {
+                    if cancel.load(Ordering::SeqCst) || stop.load(Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    assoc.send_datagram(&host, port, &payload)?;
+                }
+            }
+        })();
+        stop.store(true, Ordering::SeqCst);
+        bridge.close();
+        let upstream_result = upstream.join();
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        outcome?;
+        match upstream_result {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("UDP relay upstream thread panicked".to_string()),
         }
     }
 
@@ -466,6 +815,7 @@ mod imp {
                     completion_handler.call((ptr,));
                     return;
                 }
+                flow_tracker().lock().unwrap().begin_accepting();
                 let settings = unsafe {
                     NETransparentProxyNetworkSettings::initWithTunnelRemoteAddress(
                         NETransparentProxyNetworkSettings::alloc(),
@@ -513,6 +863,10 @@ mod imp {
                 if let Ok(st) = state().lock() {
                     st.runtime.lock().unwrap().active = false;
                 }
+                let cancelled = shutdown_flows();
+                if cancelled > 0 {
+                    record_error("provider stopped; active flows were cancelled");
+                }
                 completion_handler.call(());
             }
 
@@ -529,25 +883,88 @@ mod imp {
                     return Bool::NO;
                 }
                 let cfg = current_config();
-                let Some(expected_port) = remote_host_port(flow) else {
-                    // Captured target flow without a determinable endpoint:
-                    // still capture and close rather than leaking it direct.
-                    unsafe {
-                        flow.closeReadWithError(None);
-                        flow.closeWriteWithError(None);
+                let (id, cancel) = match flow_tracker().lock().unwrap().acquire() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // Fail closed: capture target flow and close it instead
+                        // of leaking it direct when bounded capacity is full or
+                        // provider is shutting down.
+                        record_error(&e);
+                        unsafe {
+                            flow.closeReadWithError(None);
+                            flow.closeWriteWithError(None);
+                        }
+                        return Bool::YES;
                     }
-                    return Bool::YES;
                 };
-                let _ = cfg;
                 if let Some(tcp) = flow.downcast_ref::<NEAppProxyTCPFlow>() {
-                    let flow: Retained<NEAppProxyTCPFlow> = tcp.retain();
-                    relay_tcp(flow, expected_port.0, expected_port.1, cfg);
+                    let Some((host, port)) = remote_host_port(flow) else {
+                        flow_tracker().lock().unwrap().release(id);
+                        unsafe {
+                            flow.closeReadWithError(None);
+                            flow.closeWriteWithError(None);
+                        }
+                        return Bool::YES;
+                    };
+                    let owned: Retained<NEAppProxyTCPFlow> = tcp.retain();
+                    register_handle(
+                        id,
+                        CancelHandle::Tcp(SendFlow(Retained::clone(&owned))),
+                    );
+                    let owned = SendFlow(owned);
+                    let spawn = std::thread::Builder::new()
+                        .name("singctl-netext-tcp".to_string())
+                        .spawn(move || {
+                            let result = run_tcp_relay(owned.into_inner(), host, port, cfg, cancel);
+                            if let Err(e) = &result {
+                                record_error(e);
+                            }
+                            finish_flow(id);
+                        });
+                    if spawn.is_err() {
+                        let handle = active_handles().lock().unwrap().remove(&id);
+                        if let Some(h) = handle {
+                            h.close();
+                        }
+                        unsafe {
+                            flow.closeReadWithError(None);
+                            flow.closeWriteWithError(None);
+                        }
+                        flow_tracker().lock().unwrap().release(id);
+                        record_error("failed to spawn TCP relay thread");
+                    }
                     Bool::YES
                 } else if let Some(udp) = flow.downcast_ref::<NEAppProxyUDPFlow>() {
-                    let flow: Retained<NEAppProxyUDPFlow> = udp.retain();
-                    relay_udp_fail_closed(flow);
+                    let owned: Retained<NEAppProxyUDPFlow> = udp.retain();
+                    register_handle(
+                        id,
+                        CancelHandle::Udp(SendFlow(Retained::clone(&owned))),
+                    );
+                    let owned = SendFlow(owned);
+                    let spawn = std::thread::Builder::new()
+                        .name("singctl-netext-udp".to_string())
+                        .spawn(move || {
+                            let result = run_udp_relay(owned.into_inner(), cfg, cancel);
+                            if let Err(e) = &result {
+                                record_error(e);
+                            }
+                            finish_flow(id);
+                        });
+                    if spawn.is_err() {
+                        let handle = active_handles().lock().unwrap().remove(&id);
+                        if let Some(h) = handle {
+                            h.close();
+                        }
+                        unsafe {
+                            flow.closeReadWithError(None);
+                            flow.closeWriteWithError(None);
+                        }
+                        flow_tracker().lock().unwrap().release(id);
+                        record_error("failed to spawn UDP relay thread");
+                    }
                     Bool::YES
                 } else {
+                    flow_tracker().lock().unwrap().release(id);
                     unsafe {
                         flow.closeReadWithError(None);
                         flow.closeWriteWithError(None);
@@ -614,11 +1031,12 @@ mod imp {
         // Force class registration before NetworkExtension looks it up from
         // NEProviderClasses in Info.plist.
         let _ = TransparentProxyProvider::class();
+        let _ = state();
+        let _ = flow_tracker();
+        let _ = active_handles();
         objc2::rc::autoreleasepool(|_pool| unsafe {
             NEProvider::startSystemExtensionMode();
         });
-        // Touch helpers so dead-code stripping keeps the required symbols.
-        let _ = state();
         unsafe { dispatch_main() };
         Ok(())
     }

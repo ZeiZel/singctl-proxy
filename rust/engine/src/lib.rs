@@ -150,7 +150,7 @@ pub fn capability_report() -> serde_json::Value {
             "VLESS flow=xtls-rprx-vision over UDP (requires mux.cool; fails closed explicitly)",
             "VMess alterId > 0 legacy AES-CFB (fails closed explicitly)",
             "Shadowsocks SIP003 plugins (fail closed explicitly)",
-            "REALITY live server interop matrix (client seal/verify unit-tested; local TLS downgrade rejected)",
+            "REALITY live external server matrix (env-selected local Xray 26.7.11/26.7.28/26.9.9 tcp/grpc/xhttp oracle tests exist under tests/reality_xray_interop.rs; no live external endpoints)",
             "Live external server interop for XTLS Vision, AnyTLS UoT, Hysteria xplus and WireGuard (local synthetic protocol/peer tests only)"
         ]
     })
