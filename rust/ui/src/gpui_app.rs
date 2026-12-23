@@ -194,6 +194,7 @@ enum FocusTarget {
 pub struct AppCore {
     pub state: UiState,
     pub preview: bool,
+    preview_update_prompt: bool,
     pub config_dir: Option<std::path::PathBuf>,
     pub inputs: HashMap<InputKey, Entity<TextInput>>,
     pub areas: HashMap<AreaKey, Entity<TextArea>>,
@@ -232,6 +233,17 @@ pub struct AppCore {
 impl AppCore {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let preview = std::env::var("SINGCTL_UI_PREVIEW").ok().as_deref() == Some("1");
+        let preview_launch = if preview {
+            preview_launch_options(
+                std::env::var("SINGCTL_PREVIEW_SCREEN").ok().as_deref(),
+                std::env::var("SINGCTL_PREVIEW_THEME").ok().as_deref(),
+                true,
+            )
+        } else {
+            // Preview-only overrides must have no effect in normal mode; the
+            // environment is not even consulted unless preview is active.
+            PreviewLaunchOptions::default()
+        };
         let env_solid = std::env::var("SINGCTL_UI_SOLID").ok().as_deref() == Some("1");
         // Preview must not execute even the macOS preference probe.
         let solid = preview || env_solid || !platform_translucency_allowed();
@@ -255,7 +267,10 @@ impl AppCore {
             }
         };
         let mut ui_prefs = if preview {
-            UiPrefs::default()
+            UiPrefs {
+                theme: preview_launch.theme,
+                ..UiPrefs::default()
+            }
         } else if let Some(dir) = &config_dir {
             prefs::load_prefs(dir)
         } else {
@@ -265,6 +280,7 @@ impl AppCore {
         let mut state = UiState::new(ui_prefs);
         state.log_follow = state.prefs.log_follow;
         state.log_level = state.prefs.log_level;
+        state.screen = preview_launch.screen;
         if let Some(err) = &config_error {
             state.notice = Some(Notice {
                 kind: NoticeKind::Error,
@@ -314,6 +330,7 @@ impl AppCore {
         Self {
             state,
             preview,
+            preview_update_prompt: preview_launch.show_update,
             config_dir,
             inputs,
             areas,
@@ -353,15 +370,20 @@ impl AppCore {
     pub fn startup(&mut self, cx: &mut Context<Self>) {
         self.apply_tray_visibility(cx);
         self.refresh_menus(cx);
-        self.refresh_screen_now(Screen::Overview, cx);
-        if !self.preview {
+        let initial_screen = self.state.screen;
+        self.sync_inputs(cx);
+        self.refresh_screen_now(initial_screen, cx);
+        if self.preview {
+            if self.preview_update_prompt {
+                // Preview-only synthetic consent popup: served entirely by
+                // PreviewService, never touching network/config/updater.
+                self.send(Request::UpdateCheck { auto: false }, cx);
+            }
+        } else {
             let req = Request::UpdateCheck { auto: true };
             self.send(req, cx);
             let now_ms = now_ms();
             self.state.last_auto_check_ms = Some(now_ms);
-            if let Some(pending) = self.state.pending.iter().find(|k| **k == "update-check") {
-                let _ = pending;
-            }
         }
         let task = cx.spawn(async move |this, cx| {
             loop {
@@ -1662,8 +1684,111 @@ pub fn open_main_window(cx: &mut App, core: Entity<AppCore>) {
             core
         },
     );
-    opened.detach_and_log_err(cx);
+    let failure_core = core.clone();
+    let launch_task = cx.spawn(async move |cx| {
+        if let Err(err) = opened.await {
+            let text = format!(
+                "Не удалось открыть окно Singctl: {}",
+                bounded_launch_error(&err.to_string(), 400)
+            );
+            let for_ui = text.clone();
+            cx.update(|cx| {
+                failure_core.update(cx, |core, cx| {
+                    core.state.notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: for_ui.clone(),
+                    });
+                    core.state.status_error = Some(for_ui.clone());
+                    core.window_visible = false;
+                    cx.notify();
+                });
+            });
+            eprintln!("singctl gui: {text}");
+        }
+    });
+    launch_task.detach();
     cx.activate(true);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PreviewLaunchOptions {
+    pub screen: Screen,
+    pub theme: ThemePref,
+    pub show_update: bool,
+}
+
+impl Default for PreviewLaunchOptions {
+    fn default() -> Self {
+        Self {
+            screen: Screen::Overview,
+            theme: ThemePref::System,
+            show_update: false,
+        }
+    }
+}
+
+/// Parses preview-only launch overrides. When `preview` is false every
+/// override is ignored and defaults are returned.
+pub(crate) fn preview_launch_options(
+    screen_env: Option<&str>,
+    theme_env: Option<&str>,
+    preview: bool,
+) -> PreviewLaunchOptions {
+    if !preview {
+        return PreviewLaunchOptions::default();
+    }
+    let screen_raw = screen_env.unwrap_or("").trim().to_ascii_lowercase();
+    let theme = match theme_env.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "dark" => ThemePref::Dark,
+        "light" => ThemePref::Light,
+        _ => ThemePref::System,
+    };
+    let (screen, show_update) = match screen_raw.as_str() {
+        "dashboard" | "overview" => (Screen::Overview, false),
+        "proxies" | "proxy" => (Screen::Proxies, false),
+        "sysproxy" | "system-proxy" | "system_proxy" | "sys-proxy" => (Screen::SysProxy, false),
+        "connections" | "connection" => (Screen::Connections, false),
+        "apps" | "applications" => (Screen::Apps, false),
+        "keys" | "subscriptions" => (Screen::Keys, false),
+        "logs" | "log" => (Screen::Logs, false),
+        "settings" | "setting" => (Screen::Settings, false),
+        "update" | "updates" => (Screen::Settings, true),
+        _ => (Screen::Overview, false),
+    };
+    PreviewLaunchOptions {
+        screen,
+        theme,
+        show_update,
+    }
+}
+
+/// Bounds a diagnostic for stderr/UI: control characters and whitespace runs
+/// collapse to one space and the message is capped by characters.
+pub(crate) fn bounded_launch_error(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in input.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !last_space && !out.is_empty() {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if max_chars == 0 {
+        return String::new();
+    }
+    if trimmed.chars().count() > max_chars {
+        let mut shortened: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        shortened.push('…');
+        shortened
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn core_entity(cx: &App) -> Option<Entity<AppCore>> {
@@ -1905,6 +2030,7 @@ impl Render for AppCore {
             .flex()
             .flex_row()
             .bg(theme.canvas())
+            .font(crate::views::ui_font())
             .text_color(theme.text())
             .text_size(px(14.))
             .line_height(px(20.))
@@ -1925,5 +2051,96 @@ impl Render for AppCore {
             root = root.child(dialog);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_overrides_parse_screen_theme_and_update_popup() {
+        let dark = preview_launch_options(Some("dashboard"), Some("dark"), true);
+        assert_eq!(dark.screen, Screen::Overview);
+        assert_eq!(dark.theme, ThemePref::Dark);
+        assert!(!dark.show_update);
+
+        let light = preview_launch_options(Some("proxies"), Some("light"), true);
+        assert_eq!(light.screen, Screen::Proxies);
+        assert_eq!(light.theme, ThemePref::Light);
+
+        let settings = preview_launch_options(Some("settings"), None, true);
+        assert_eq!(settings.screen, Screen::Settings);
+        assert!(!settings.show_update);
+        assert_eq!(settings.theme, ThemePref::System);
+
+        let update = preview_launch_options(Some("update"), Some("DARK"), true);
+        assert_eq!(update.screen, Screen::Settings);
+        assert!(update.show_update);
+        assert_eq!(update.theme, ThemePref::Dark);
+
+        for (raw, expected) in [
+            ("sysproxy", Screen::SysProxy),
+            ("system-proxy", Screen::SysProxy),
+            ("connections", Screen::Connections),
+            ("apps", Screen::Apps),
+            ("keys", Screen::Keys),
+            ("logs", Screen::Logs),
+        ] {
+            assert_eq!(
+                preview_launch_options(Some(raw), None, true).screen,
+                expected
+            );
+        }
+        let unknown = preview_launch_options(Some("nope"), Some("sepia"), true);
+        assert_eq!(unknown.screen, Screen::Overview);
+        assert_eq!(unknown.theme, ThemePref::System);
+        assert!(!unknown.show_update);
+    }
+
+    #[test]
+    fn preview_overrides_are_ignored_outside_preview() {
+        let ignored = preview_launch_options(Some("update"), Some("dark"), false);
+        assert_eq!(ignored.screen, Screen::Overview);
+        assert_eq!(ignored.theme, ThemePref::System);
+        assert!(!ignored.show_update);
+    }
+
+    #[test]
+    fn launch_error_diagnostic_is_bounded_and_single_line() {
+        let raw = format!(
+            "line1\n\tline2\u{0007}  {}",
+            "очень длинная ошибка ".repeat(60)
+        );
+        let bounded = bounded_launch_error(&raw, 64);
+        assert!(bounded.chars().count() <= 64);
+        assert!(bounded.ends_with('…'));
+        assert!(!bounded.contains('\n'));
+        assert!(!bounded.contains('\t'));
+        assert!(!bounded.contains('\u{0007}'));
+        assert!(!bounded.contains("  "));
+        assert_eq!(bounded_launch_error("  ok\n", 20), "ok");
+        assert_eq!(bounded_launch_error("anything", 0), "");
+    }
+
+    #[test]
+    fn fonts_include_linux_cyrillic_fallbacks() {
+        let ui = crate::views::ui_font();
+        let ui_fallbacks = ui.fallbacks.expect("ui fallbacks").fallback_list().to_vec();
+        assert!(ui_fallbacks.iter().any(|f| f.contains("DejaVu Sans")));
+        assert!(ui_fallbacks.iter().any(|f| f.contains("Noto Sans")));
+        let mono = crate::views::mono_font();
+        let mono_fallbacks = mono
+            .fallbacks
+            .expect("mono fallbacks")
+            .fallback_list()
+            .to_vec();
+        assert!(
+            mono_fallbacks
+                .iter()
+                .any(|f| f.contains("DejaVu Sans Mono"))
+        );
+        assert!(mono_fallbacks.iter().any(|f| f.contains("Noto Sans Mono")));
+        assert!(mono_fallbacks.iter().any(|f| f.contains("Liberation Mono")));
     }
 }

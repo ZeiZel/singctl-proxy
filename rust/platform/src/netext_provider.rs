@@ -13,10 +13,6 @@
 //! ASSOCIATE with RFC 1928 framing, IPv4/IPv6 endpoints and bounded batches.
 //! Both relay paths are bounded by `FlowTracker` and cancelled on `stopProxy`.
 
-use crate::neetext::ExtensionConfig;
-use crate::netext_core::{ProviderRuntime, handle_provider_ipc};
-use std::sync::{Arc, Mutex};
-
 #[cfg(target_os = "macos")]
 pub use imp::run_system_extension;
 
@@ -28,11 +24,10 @@ pub fn run_system_extension() -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod imp {
     #![allow(deprecated)]
-    use super::*;
-    use crate::neetext::default_app_group_config_path;
+    use crate::neetext::{ExtensionConfig, default_app_group_config_path};
     use crate::netext_core::{
-        FlowTracker, MAX_UDP_DATAGRAM_SIZE, MAX_UDP_DATAGRAMS_PER_BATCH, SocksUdpAssociation,
-        UDP_IDLE_TIMEOUT, socks5, validate_bundle_id,
+        FlowTracker, MAX_UDP_DATAGRAM_SIZE, MAX_UDP_DATAGRAMS_PER_BATCH, ProviderRuntime,
+        SocksUdpAssociation, UDP_IDLE_TIMEOUT, handle_provider_ipc, socks5, validate_bundle_id,
     };
     use block2::{DynBlock, RcBlock};
     use objc2::rc::Retained;
@@ -51,6 +46,7 @@ mod imp {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct NativeState {

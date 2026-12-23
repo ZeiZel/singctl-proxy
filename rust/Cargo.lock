@@ -6230,6 +6230,7 @@ dependencies = [
  "base64 0.22.1",
  "gpui",
  "gpui_platform",
+ "libc",
  "serde",
  "serde_json",
  "singctl-update",

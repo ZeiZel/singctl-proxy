@@ -142,6 +142,10 @@ Payloads implemented by `handle`:
   Developer ID/Team checks and `OSSystemExtensionManager` approval remain external/VM acceptance
   steps. No per-app traffic coverage is claimed without an approved signed extension on a VM.
 * Linux has no native cgroup/nft per-PID interception router (`PROC-*` env fallback remains).
+  All Objective-C/NetworkExtension/SystemExtensions imports and modules are
+  `cfg(target_os = "macos")` gated; Linux builds expose the explicit unsupported
+  activation/`run_system_extension` results above and compile without Apple frameworks or
+  macOS-only unused imports.
 
 ## 4. User startup (`startup`)
 

@@ -16,6 +16,12 @@ GUI sidecar, TUI, web view or shell is required.
 
 - Eight Russian-language screens in the 1.17 navigation order: Обзор, Прокси,
   Системный прокси, Соединения, Приложения, Ключи, Журнал, Настройки.
+- Text rendering uses GPUI's real platform text systems (the `font-kit`
+  feature of `gpui_platform` is enabled so macOS is not built with
+  `NoopTextSystem`). UI and monospace fonts carry explicit Cyrillic-capable
+  fallback families (`DejaVu Sans`/`Noto Sans` and `DejaVu Sans Mono`/
+  `Noto Sans Mono`/`Liberation Mono`), with Linux primaries that exist on
+  typical distributions instead of macOS-only Menlo.
 - Light, dark and system themes using the specified palette tokens; chrome
   opacity 80–100% (default 92%); tables, text, focus rings and dialogs stay
   opaque. On macOS the accessibility “Reduce transparency” preference is
@@ -46,8 +52,11 @@ GUI sidecar, TUI, web view or shell is required.
   `update check [--auto] --json`, `update install --confirm TOKEN --json`,
   `update later TOKEN --json`, `update skip TOKEN --json`. The same executable
   is resolved via `std::env::current_exe()` and launched from a worker thread.
-  Available offers are de-duplicated by token/version/size/url; changed offers
-  reset confirmation.
+  CLI helper calls run in a dedicated process group with non-blocking bounded
+  stdout/stderr reads; timeout cleanup and normal-exit cleanup kill only that
+  helper process group, so inherited pipes from surviving children cannot
+  extend the strict timeout. Available offers are de-duplicated by
+  token/version/size/url; changed offers reset confirmation.
 - Confirmed installation captures and verifies the installed GUI executable
   **before** replacement (canonical path; Linux `" (deleted)"` procfs suffix is
   stripped), runs the updater, then re-verifies the replaced executable (regular,
@@ -130,14 +139,27 @@ manifest carries the same entries for crate-local builds/tests.
 ```bash
 cd rust/ui
 CARGO_BUILD_JOBS=3 cargo run --example preview
+# or for visual acceptance with a chosen screen/theme:
+SINGCTL_PREVIEW_SCREEN=dashboard SINGCTL_PREVIEW_THEME=dark cargo run --example preview
+SINGCTL_PREVIEW_SCREEN=update SINGCTL_PREVIEW_THEME=light cargo run --example preview
 ```
 
 `examples/preview.rs` sets `SINGCTL_UI_PREVIEW=1` before GPUI starts. That
 backend returns deterministic synthetic data only and displays a permanent
-«ПРЕДПРОСМОТР · ДЕМО-ДАННЫЕ» banner. Mutating actions return an explicit
-preview-denied error, never a fake success; `singctl update` is never spawned.
-The preview was compiled (debug and release) but **not launched** during the
-isolated implementation run in accordance with the “no live launches” rule.
+«ПРЕДПРОСМОТР · ДЕМО-ДАННЫЕ» banner. Preview-only launch overrides are honored
+**only** when `SINGCTL_UI_PREVIEW=1`; outside preview they are ignored:
+
+* `SINGCTL_PREVIEW_SCREEN=dashboard|overview|proxies|sysproxy|system-proxy|connections|apps|keys|logs|settings|update`
+  selects the initial screen (`update` selects Settings and immediately opens
+  the real consent popup backed by the synthetic preview offer).
+* `SINGCTL_PREVIEW_THEME=dark|light` selects the preview theme; invalid/missing
+  values keep the system theme.
+
+Mutating actions return an explicit preview-denied error, never a fake success;
+the direct updater, daemon, browser opener, control socket, network and real
+config files are never touched by preview. The preview was compiled (debug and
+release) but **not launched** during the isolated implementation run in
+accordance with the “no live launches” rule.
 
 For integration screenshots in a disposable environment, the same variable
 can be set on a real binary before `singctl gui`:
@@ -160,12 +182,15 @@ CARGO_BUILD_JOBS=3 cargo build --release --example preview
 The unit suite uses only temp directories, synthetic payloads, loopback Unix
 socket fakes and synthetic shell helpers for the update CLI, fake daemon and
 fake relaunched GUI (no real GUI, service, updater, network or user directory
-is invoked). Current suite: 73 tests covering state/actions, update JSON
-cross-boundary parsing, direct progress/cancel (safe cancellation, unsafe-stage
-cancel disabled/late flag ignored, localized outcomes, rollback-error
-classification), relaunch success/failure/postpone/preview paths, Linux
-deleted-path normalization, consent/modal/focus policy, on-demand daemon start
-(single/concurrent, read-only non-start, failure) and secret redaction.
+is invoked). Current suite: 79 tests covering state/actions, preview screen/
+theme/consent overrides (and ignoring them outside preview), launch-error
+diagnostic bounds, font fallback lists, update JSON cross-boundary parsing,
+update-helper process-group cleanup with surviving children and strict
+timeouts, direct progress/cancel (safe cancellation, unsafe-stage cancel
+disabled/late flag ignored, localized outcomes, rollback-error classification),
+relaunch success/failure/postpone/preview paths, Linux deleted-path
+normalization, consent/modal/focus policy, on-demand daemon start
+(single/concurrent/read-only non-start/failure) and secret redaction.
 
 ## Known gaps / not verified here
 

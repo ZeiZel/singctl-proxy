@@ -22,6 +22,17 @@ CARGO_BUILD_JOBS=3 cargo build --bin singctl-netext
 `cargo build --release` builds both the library and the optional `singctl-netext` target on macOS.
 The extension target is compile/link-only evidence; it has not been signed, activated or run.
 
+**Linux cfg guards:** all `objc2`, NetworkExtension and SystemExtensions dependencies/adapters are
+declared under `[target.'cfg(target_os = "macos")'.dependencies]` and `#[cfg(target_os = "macos")]`
+modules. On Linux `macos_native::{activation_status, request_activation}` return an explicit
+unsupported/failed status, `netext_provider::run_system_extension` returns a specific macOS-only
+error, and unused macOS-only imports/alias helpers are cfg-gated or `cfg_attr(not(macos),
+allow(dead_code))` (the pure alias validation helpers remain unit-testable on Linux). The Linux
+`singctl-netext` binary prints the same unsupported error and does not link Apple frameworks.
+
+
+
+
 ## Shared CLI contract for sibling crates
 
 ```rust

@@ -16,6 +16,59 @@ use crate::model::*;
 use crate::prefs::{LogLevelFilter, ThemePref};
 use crate::theme::Theme;
 
+const UI_FALLBACK_FAMILIES: &[&str] = &[
+    "DejaVu Sans",
+    "Noto Sans",
+    "Liberation Sans",
+    "Ubuntu",
+    "Cantarell",
+    "Adwaita Sans",
+    "Segoe UI",
+    "Arial",
+];
+
+const MONO_FALLBACK_FAMILIES: &[&str] = &[
+    "DejaVu Sans Mono",
+    "Noto Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+    "Menlo",
+    "Noto Sans",
+    "DejaVu Sans",
+    "Liberation Sans",
+];
+
+/// Application UI font with explicit Cyrillic-capable sans fallbacks.
+pub(crate) fn ui_font() -> gpui::Font {
+    let primary = if cfg!(target_os = "macos") {
+        ".SystemUIFont"
+    } else {
+        "DejaVu Sans"
+    };
+    let mut font = gpui::font(primary);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        UI_FALLBACK_FAMILIES.iter().map(|s| s.to_string()).collect(),
+    ));
+    font
+}
+
+/// Monospace font for numbers/logs/editors with Linux/macOS Cyrillic fallback.
+pub(crate) fn mono_font() -> gpui::Font {
+    let primary = if cfg!(target_os = "macos") {
+        "Menlo"
+    } else {
+        "DejaVu Sans Mono"
+    };
+    let mut font = gpui::font(primary);
+    font.fallbacks = Some(gpui::FontFallbacks::from_fonts(
+        MONO_FALLBACK_FAMILIES
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    ));
+    font
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ButtonKind {
     Primary,
@@ -962,7 +1015,7 @@ impl AppCore {
                     )
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font(mono_font())
                             .text_size(px(13.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text())
@@ -1394,7 +1447,7 @@ impl AppCore {
                                 .child(
                                     div()
                                         .w(px(44.))
-                                        .font_family("Menlo")
+                                        .font(mono_font())
                                         .text_size(px(12.))
                                         .text_color(theme.text_secondary())
                                         .child(format!("{}", row.index + 1)),
@@ -1453,7 +1506,7 @@ impl AppCore {
                                         )
                                         .child(
                                             div()
-                                                .font_family("Menlo")
+                                                .font(mono_font())
                                                 .text_size(px(12.))
                                                 .text_color(delay_color)
                                                 .child(delay_text),
@@ -1975,7 +2028,7 @@ impl AppCore {
                                             .child(
                                                 div()
                                                     .w(px(106.))
-                                                    .font_family("Menlo")
+                                                    .font(mono_font())
                                                     .text_size(px(11.5))
                                                     .text_color(theme.text_secondary())
                                                     .child(format!(
@@ -1987,7 +2040,7 @@ impl AppCore {
                                             .child(
                                                 div()
                                                     .w(px(82.))
-                                                    .font_family("Menlo")
+                                                    .font(mono_font())
                                                     .text_size(px(11.5))
                                                     .text_color(theme.text_secondary())
                                                     .child(connection_duration(&row.start, now)),
@@ -2420,7 +2473,7 @@ impl AppCore {
                                                         .child(
                                                             div()
                                                                 .w(px(90.))
-                                                                .font_family("Menlo")
+                                                                .font(mono_font())
                                                                 .text_size(px(11.5))
                                                                 .text_color(theme.text_secondary())
                                                                 .child(pids),
@@ -2521,7 +2574,7 @@ impl AppCore {
                                                         .child(
                                                             div()
                                                                 .w(px(78.))
-                                                                .font_family("Menlo")
+                                                                .font(mono_font())
                                                                 .text_size(px(12.))
                                                                 .text_color(theme.text_secondary())
                                                                 .child(proc.pid.to_string()),
@@ -2540,7 +2593,7 @@ impl AppCore {
                                                                 .w(px(130.))
                                                                 .min_w_0()
                                                                 .truncate()
-                                                                .font_family("Menlo")
+                                                                .font(mono_font())
                                                                 .text_size(px(11.5))
                                                                 .text_color(theme.text_secondary())
                                                                 .child(proc.ports.clone()),
@@ -3006,7 +3059,7 @@ impl AppCore {
                                                         .child(
                                                             div()
                                                                 .w(px(44.))
-                                                                .font_family("Menlo")
+                                                                .font(mono_font())
                                                                 .text_size(px(12.))
                                                                 .text_color(theme.text_secondary())
                                                                 .child(format!(
@@ -3203,7 +3256,7 @@ impl AppCore {
                                                             .gap_3()
                                                             .text_size(px(11.5))
                                                             .text_color(theme.text_secondary())
-                                                            .child(div().font_family("Menlo").child(mask_subscription_url(&sub.url)))
+                                                            .child(div().font(mono_font()).child(mask_subscription_url(&sub.url)))
                                                             .child(last_update)
                                                             .child(usage),
                                                     )
@@ -3404,7 +3457,7 @@ impl AppCore {
                                                 .px(px(10.))
                                                 .border_b_1()
                                                 .border_color(theme.border().opacity(0.35))
-                                                .font_family("Menlo")
+                                                .font(mono_font())
                                                 .text_size(px(11.5))
                                                 .line_height(px(17.))
                                                 .text_color(color)
@@ -3499,7 +3552,7 @@ impl AppCore {
                     .w(px(56.))
                     .flex()
                     .justify_center()
-                    .font_family("Menlo")
+                    .font(mono_font())
                     .text_size(px(13.))
                     .text_color(theme.text())
                     .child(format!("{}%", self.state.prefs.opacity)),
@@ -3981,7 +4034,7 @@ impl AppCore {
         };
         panel = panel.child(
             div()
-                .font_family("Menlo")
+                .font(mono_font())
                 .text_size(px(12.5))
                 .text_color(theme.text_secondary())
                 .child(format!(
@@ -4148,7 +4201,7 @@ impl AppCore {
                         .when_some(dialog.progress.progress_text_ru(), |el, text| {
                             el.child(
                                 div()
-                                    .font_family("Menlo")
+                                    .font(mono_font())
                                     .text_size(px(11.))
                                     .text_color(theme.text_secondary())
                                     .child(text),

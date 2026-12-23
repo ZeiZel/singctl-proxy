@@ -4,6 +4,8 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+use std::os::unix::io::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -14,6 +16,7 @@ use crate::types::{UpdateActionReply, UpdateCheck};
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(90);
 pub const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_UPDATE_STREAM_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct UpdateTimeouts {
@@ -140,64 +143,171 @@ impl UpdateRunner {
                 .clone()
                 .unwrap_or_else(|| "программа обновления недоступна".to_string())
         })?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .arg("update")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // Dedicated process group: timeout cleanup kills only this helper
+            // and its descendants, never the GUI or unrelated processes.
+            .process_group(0);
+        let mut child = command
             .spawn()
             .map_err(|e| format!("не удалось запустить встроенное обновление: {e}"))?;
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let stdout_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut out) = stdout {
-                let _ = out.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let stderr_reader = thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut err) = stderr {
-                let _ = err.read_to_end(&mut buf);
-            }
-            buf
-        });
+        let helper_pid = child.id();
+        let mut stdout = child.stdout.take();
+        let mut stderr = child.stderr.take();
+        let pipe_setup = stdout
+            .as_ref()
+            .map(set_pipe_nonblocking)
+            .unwrap_or(Ok(()))
+            .and_then(|_| stderr.as_ref().map(set_pipe_nonblocking).unwrap_or(Ok(())));
+        if let Err(e) = pipe_setup {
+            terminate_helper_group(helper_pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("не удалось настроить канал обновления: {e}"));
+        }
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut out_eof = false;
+        let mut err_eof = false;
+        let mut out_exceeded = false;
+        let mut err_exceeded = false;
         let started = Instant::now();
         let status = loop {
+            drain_pipe(&mut stdout, &mut out_buf, &mut out_exceeded, &mut out_eof);
+            drain_pipe(&mut stderr, &mut err_buf, &mut err_exceeded, &mut err_eof);
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if started.elapsed() >= timeout {
+                        terminate_helper_group(helper_pid);
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = stdout_reader.join();
-                        let _ = stderr_reader.join();
+                        // Close our read ends immediately; no reader threads are
+                        // joined, so an escaped descendant cannot stretch the
+                        // configured timeout.
+                        drop(stdout.take());
+                        drop(stderr.take());
                         return Err("Операция обновления не завершилась вовремя".into());
                     }
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => {
+                    terminate_helper_group(helper_pid);
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_reader.join();
-                    let _ = stderr_reader.join();
+                    drop(stdout.take());
+                    drop(stderr.take());
                     return Err(format!("не удалось дождаться обновления: {e}"));
                 }
             }
         };
-        let out = stdout_reader.join().unwrap_or_default();
-        let err = stderr_reader.join().unwrap_or_default();
-        let stdout = String::from_utf8(out)
+        // The direct child exited; kill any leftover background descendants
+        // that inherited its pipes (same dedicated process group only).
+        terminate_helper_group(helper_pid);
+        // Drain bytes already buffered in the pipes, then close our ends. All
+        // reads are non-blocking and capped, so this cannot hang or grow
+        // without bound even if an escaped process keeps a write end open.
+        for _ in 0..8 {
+            drain_pipe(&mut stdout, &mut out_buf, &mut out_exceeded, &mut out_eof);
+            drain_pipe(&mut stderr, &mut err_buf, &mut err_exceeded, &mut err_eof);
+            if out_eof && err_eof {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(stdout.take());
+        drop(stderr.take());
+        let _ = err_exceeded;
+        if out_exceeded {
+            return Err("Ответ программы обновления превышает допустимый размер".into());
+        }
+        let stdout = String::from_utf8(out_buf)
             .map_err(|_| "Ответ программы обновления не является корректным UTF-8".to_string())?;
-        let stderr = String::from_utf8_lossy(&err).into_owned();
+        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
         Ok(RawOutput {
             success: status.success(),
             code: status.code(),
             stdout,
             stderr,
         })
+    }
+}
+
+fn set_pipe_nonblocking<R: AsRawFd>(reader: &R) -> std::io::Result<()> {
+    let fd = reader.as_raw_fd();
+    // SAFETY: fd is a live pipe descriptor owned by the child process handle.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: same live descriptor; only O_NONBLOCK is added.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Kills only the process group created for this update helper. Negative PID
+/// targets that group; PID 0/1 and our own group are never passed.
+fn terminate_helper_group(helper_pid: u32) {
+    if helper_pid > 1 && helper_pid <= i32::MAX as u32 {
+        // SAFETY: the helper was spawned with process_group(0), so its group
+        // id equals helper_pid and contains no unrelated process.
+        unsafe {
+            libc::kill(-(helper_pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+fn drain_pipe<R: Read>(
+    reader: &mut Option<R>,
+    buf: &mut Vec<u8>,
+    exceeded: &mut bool,
+    eof: &mut bool,
+) {
+    if *exceeded {
+        *reader = None;
+        return;
+    }
+    if *eof || reader.is_none() {
+        return;
+    }
+    {
+        let Some(stream) = reader.as_mut() else {
+            return;
+        };
+        loop {
+            let mut chunk = [0u8; 8192];
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    *eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    let remaining = MAX_UPDATE_STREAM_BYTES.saturating_sub(buf.len());
+                    if n > remaining {
+                        buf.extend_from_slice(&chunk[..remaining]);
+                        *exceeded = true;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    *eof = true;
+                    break;
+                }
+            }
+        }
+    }
+    if *exceeded {
+        // Drop the read end so a writer cannot remain blocked on a full pipe.
+        *reader = None;
     }
 }
 
@@ -566,5 +676,66 @@ exit 3"#,
         assert_eq!(args, "gui\n");
         assert_eq!(env, format!("{}\n", config.display()));
         assert!(spawn_gui_relaunch(&tmp.path().join("missing"), Some(&config)).is_err());
+    }
+    #[test]
+    fn timeout_kills_helper_process_group_and_descendant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("child-survived");
+        let path = tmp.path().join("fake-singctl");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n( sleep 0.4; printf survived > \"{}\" ) &\nwait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = UpdateRunner::with_program(path).with_timeouts(UpdateTimeouts {
+            check: Duration::from_millis(60),
+            action: Duration::from_millis(60),
+            install: Duration::from_millis(60),
+        });
+        let started = Instant::now();
+        let err = runner.check(true).unwrap_err();
+        assert!(err.contains("вовремя"));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout must not wait for descendant pipes"
+        );
+        thread::sleep(Duration::from_millis(600));
+        assert!(
+            !marker.exists(),
+            "background descendant must be killed with helper's process group"
+        );
+    }
+
+    #[test]
+    fn successful_helper_exit_is_bounded_when_descendant_keeps_pipes_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("normal-child-survived");
+        let path = tmp.path().join("fake-singctl");
+        fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n( sleep 0.5; printf survived > \"{}\" ) &\nprintf '%s\\n' '{{\"status\":\"current\",\"version\":\"1.18.0\",\"current\":\"1.18.0\",\"size\":0,\"notes\":\"\",\"url\":\"\",\"token\":\"\",\"message\":\"ok\"}}'\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let runner = UpdateRunner::with_program(path);
+        let started = Instant::now();
+        let reply = runner.check(false).unwrap();
+        assert_eq!(reply.status, "current");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "successful exit must not wait for surviving child pipes"
+        );
+        thread::sleep(Duration::from_millis(650));
+        assert!(
+            !marker.exists(),
+            "normal completion must clean up helper process group descendants"
+        );
     }
 }

@@ -12,8 +12,9 @@ path = "src/lib.rs"
 
 [dependencies]
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "wayland", "x11"] }
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "wayland", "x11", "font-kit"] }
 base64 = "0.22"
+libc = "0.2"
 tray-icon = { version = "0.28", default-features = false, features = ["ksni"] }
 singctl-update = { path = "../update" }
 serde = { version = "1", features = ["derive"] }

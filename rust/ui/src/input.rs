@@ -855,7 +855,7 @@ impl Render for TextArea {
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key_down))
             .overflow_y_scroll()
-            .font_family("Menlo")
+            .font(crate::views::mono_font())
             .text_size(px(12.5))
             .line_height(px(18.))
             .child(display)

@@ -3,8 +3,10 @@ mod support;
 use singctl_platform::files::{
     atomic_write, ensure_private_dir, read_limited, reject_symlink_ancestors,
 };
+#[cfg(target_os = "macos")]
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "macos")]
 fn canonical_temp_alias(prefix: &str) -> Option<(support::TempDir, PathBuf)> {
     let tmp = support::TempDir::new(prefix);
     let canon = tmp.path().to_path_buf();

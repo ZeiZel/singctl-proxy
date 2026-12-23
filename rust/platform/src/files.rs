@@ -16,6 +16,7 @@ pub fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn apple_root_alias_target(alias: &str) -> Option<&'static str> {
     match alias {
         "/var" => Some("/private/var"),
@@ -25,6 +26,7 @@ fn apple_root_alias_target(alias: &str) -> Option<&'static str> {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn apple_alias_values_allowed(
     alias: &str,
     link_target: &Path,
