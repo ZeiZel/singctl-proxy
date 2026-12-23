@@ -156,6 +156,7 @@ type ProxyGroup struct {
 	Available bool          `json:"available"`
 	Auto      bool          `json:"auto"`
 	Selected  string        `json:"selected"`
+	Warning   string        `json:"warning,omitempty"`
 	Members   []ProxyMember `json:"members"`
 }
 

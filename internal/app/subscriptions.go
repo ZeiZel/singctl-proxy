@@ -316,6 +316,8 @@ func (e *Executor) clearLinks(ctx context.Context) error {
 	e.mu.Lock()
 	e.mgr = nil
 	e.links = nil
+	e.gen++
+	e.groupActive = false
 	e.mu.Unlock()
 
 	e.cfgMu.Lock()

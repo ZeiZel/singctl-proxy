@@ -28,6 +28,10 @@ struct SingctlPreviewMain {
             runScreenChecks()
             return
         }
+        if CommandLine.arguments.contains("--proxies-checks") {
+            runProxyChecks()
+            return
+        }
         let options = CaptureOptions(arguments: Array(CommandLine.arguments.dropFirst()))
         let controlState = PreviewControlState()
         let control = ControlClient(
@@ -567,6 +571,591 @@ struct SingctlPreviewMain {
 
         print("Theme persistence checks passed")
     }
+
+    // MARK: - Proxy selection and window-size regression checks
+
+    /// Exercises the real Proxies screen against an in-memory backend only:
+    /// additive ProxyGroup warning, warned automatic selection, stale
+    /// poll/selection ordering, automatic selection off -> effective pin, and
+    /// window frame stability while switching/resizing with 12 or many nodes.
+    @MainActor
+    private static func runProxyChecks() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 25) {
+            fputs("Proxy selection checks stalled\n", stderr)
+            exit(1)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        InstalledApps.harnessApps = []
+        SystemExtensionActivator.shared.setStatusForHarness(.needsUserApproval)
+
+        let legacy = try! JSONDecoder().decode(
+            ProxyGroup.self,
+            from: Data(#"{"available":true,"auto":false,"selected":"proxy-0","members":[{"tag":"proxy-0","index":0,"name":"Legacy node","delay":42}]}"#.utf8)
+        )
+        precondition(legacy.warning.isEmpty)
+        precondition(legacy.effectiveMember?.tag == "proxy-0")
+
+        let additive = try! JSONDecoder().decode(
+            ProxyGroup.self,
+            from: Data(#"{"available":true,"auto":true,"selected":"proxy-1","members":[{"tag":"proxy-0","index":0,"name":"Old pin","delay":42},{"tag":"proxy-1","index":1,"name":"Effective auto node","delay":31}],"warning":"Pinned server removed; switched to automatic selection"}"#.utf8)
+        )
+        precondition(additive.auto && additive.warning == "Pinned server removed; switched to automatic selection")
+        precondition(additive.effectiveMember?.tag == "proxy-1", "warned auto mode must expose the new effective node")
+
+        let singleWarning = try! JSONDecoder().decode(
+            ProxyGroup.self,
+            from: Data(#"{"available":false,"auto":true,"selected":"proxy-0","members":[{"tag":"proxy-0","index":0,"name":"Only node","delay":55}],"warning":"Pinned server removed with one remaining node"}"#.utf8)
+        )
+        precondition(!singleWarning.available && singleWarning.auto)
+        precondition(!singleWarning.warning.isEmpty)
+        precondition(singleWarning.effectiveMember?.tag == "proxy-0")
+
+        Task { @MainActor in
+            await runProxyModelChecks()
+            await runProxyLayoutChecks()
+            print("Proxy selection checks passed")
+            exit(0)
+        }
+        RunLoop.main.run()
+    }
+
+    @MainActor
+    private static func waitForProxyCondition(
+        timeout: TimeInterval = 5,
+        _ condition: @MainActor () -> Bool
+    ) async {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while !condition() && Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        precondition(condition(), "Timed out waiting for proxy fixture state")
+    }
+
+    @MainActor
+    private static func settleProxyHost(
+        window: NSWindow, hosting: NSHostingView<some View>, ticks: Int = 8
+    ) async {
+        for _ in 0..<ticks {
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            try? await Task.sleep(nanoseconds: 12_000_000)
+        }
+        window.layoutIfNeeded()
+        hosting.layoutSubtreeIfNeeded()
+    }
+
+    @MainActor
+    private static func runProxyModelChecks() async {
+        // Auto-off pins the currently effective member and never calls a
+        // mutation during read-only loads.
+        let backend = DemoBackend()
+        let autoGroup = ProxyGroup(
+            available: true, auto: true, selected: "proxy-1",
+            members: [
+                ProxyGroupMember(tag: "proxy-0", index: 0, name: "Alpha edge", delay: 48),
+                ProxyGroupMember(tag: "proxy-1", index: 1, name: "Beta edge", delay: 31),
+            ]
+        )
+        backend.setProxyGroupForHarness(autoGroup)
+        let model = ProxiesModel()
+        await model.load(backend: backend)
+        precondition(model.effectiveMember?.tag == "proxy-1")
+        precondition(model.autoToggleTarget(on: false) == "proxy-1")
+        precondition(model.autoToggleTarget(on: true) == "auto")
+        precondition(backend.proxySelectCalls == 0, "Polling must not change selection")
+        await model.load(backend: backend)
+        precondition(model.group.auto && model.group.selected == "proxy-1")
+        precondition(backend.proxySelectCalls == 0, "Background loads must not switch auto state")
+
+        let pinnedTarget = model.autoToggleTarget(on: false)!
+        model.select(pinnedTarget, backend: backend)
+        await waitForProxyCondition { model.pendingTag == nil && !model.group.auto && model.group.selected == "proxy-1" }
+        precondition(backend.proxySelectTags == ["proxy-1"])
+        precondition(model.errorMessage == nil)
+
+        // Warned automatic switch: Auto stays on, the new effective member is
+        // displayed, and polling alone never mutates selection or hides the
+        // warning; a disabled single-member snapshot still surfaces both.
+        let warnedAuto = ProxyGroup(
+            available: true, auto: true, selected: "proxy-1",
+            members: [
+                ProxyGroupMember(tag: "proxy-0", index: 0, name: "Alpha edge", delay: 48),
+                ProxyGroupMember(tag: "proxy-1", index: 1, name: "Beta edge", delay: 31),
+            ],
+            warning: "Pinned server removed; traffic moved to automatic selection"
+        )
+        backend.setProxyGroupForHarness(warnedAuto)
+        await model.load(backend: backend)
+        precondition(model.group.auto && model.effectiveMember?.tag == "proxy-1")
+        precondition(model.displayedWarning == warnedAuto.warning)
+        precondition(model.autoToggleTarget(on: false) == "proxy-1")
+        precondition(model.autoToggleTarget(on: true) == "auto")
+        precondition(backend.proxySelectCalls == 1, "Loading the warned snapshot must not mutate selection")
+
+        let singleMember = ProxyGroup(
+            available: false, auto: true, selected: "proxy-0",
+            members: [ProxyGroupMember(tag: "proxy-0", index: 0, name: "Only edge", delay: 55)],
+            warning: "Pinned server removed; automatic selection kept the only remaining node"
+        )
+        backend.setProxyGroupForHarness(singleMember)
+        await model.load(backend: backend)
+        precondition(model.displayedWarning == singleMember.warning)
+        precondition(model.effectiveMember?.tag == "proxy-0" && model.group.auto)
+        precondition(model.autoToggleTarget(on: false) == nil, "Unavailable single-member group must not mutate")
+
+        // A poll in flight must leave the warning and effective node visible.
+        let warningPollGate = SuspendedProxyGroupCall()
+        backend.onProxyGroup = { try await warningPollGate.wait() }
+        let warningPoll = Task { @MainActor in await model.load(backend: backend) }
+        await waitForProxyCondition { warningPollGate.started }
+        precondition(model.displayedWarning == singleMember.warning)
+        precondition(model.effectiveMember?.tag == "proxy-0" && model.group.auto)
+        warningPollGate.resume(singleMember)
+        await warningPoll.value
+        precondition(model.displayedWarning == singleMember.warning)
+        backend.onProxyGroup = nil
+
+        // Explicit new node from the warned Auto state clears the warning and
+        // selects that node, matching the daemon's new snapshot.
+        backend.setProxyGroupForHarness(warnedAuto)
+        await model.load(backend: backend)
+        precondition(model.group.auto && model.displayedWarning != nil)
+        model.select("proxy-0", backend: backend)
+        await waitForProxyCondition {
+            model.pendingTag == nil && !model.group.auto
+                && model.group.selected == "proxy-0"
+                && model.effectiveMember?.tag == "proxy-0"
+                && model.group.warning.isEmpty
+        }
+        let autoBefore = backend.proxySelectCalls
+        await model.load(backend: backend)
+        precondition(backend.proxySelectCalls == autoBefore, "Polling must not change selection after warning")
+
+        // Stale poll returning during a pending pin is ignored.
+        let staleBackend = DemoBackend()
+        let oldGroup = ProxyGroup(
+            available: true, auto: true, selected: "proxy-0",
+            members: [
+                ProxyGroupMember(tag: "proxy-0", index: 0, name: "Old primary", delay: 42),
+                ProxyGroupMember(tag: "proxy-1", index: 1, name: "New primary", delay: 24),
+            ]
+        )
+        staleBackend.setProxyGroupForHarness(oldGroup)
+        let staleModel = ProxiesModel()
+        await staleModel.load(backend: staleBackend)
+
+        let staleDuringPin = SuspendedProxyGroupCall()
+        let pendingSelect = SuspendedProxySelectCall()
+        var groupCalls = 0
+        staleBackend.onProxyGroup = {
+            groupCalls += 1
+            if groupCalls == 1 { return try await staleDuringPin.wait() }
+            return staleBackend.proxyGroupSnapshotForHarness()
+        }
+        staleBackend.onProxySelect = { _ in try await pendingSelect.wait() }
+        let stalePoll = Task { @MainActor in await staleModel.load(backend: staleBackend) }
+        await waitForProxyCondition { staleDuringPin.started }
+        staleModel.select("proxy-1", backend: staleBackend)
+        await waitForProxyCondition { pendingSelect.started && staleModel.pendingTag == "proxy-1" }
+        staleDuringPin.resume(oldGroup)
+        await stalePoll.value
+        precondition(staleModel.group.auto && staleModel.group.selected == "proxy-0", "Stale poll overwrote pending pin")
+        precondition(staleModel.pendingTag == "proxy-1")
+        pendingSelect.resume()
+        await waitForProxyCondition {
+            staleModel.pendingTag == nil && !staleModel.group.auto && staleModel.group.selected == "proxy-1"
+        }
+        precondition(staleModel.errorMessage == nil)
+
+        // Stale success after a later pin confirmed cannot overwrite it.
+        staleBackend.onProxySelect = nil
+        let lateStale = SuspendedProxyGroupCall()
+        groupCalls = 0
+        staleBackend.onProxyGroup = {
+            groupCalls += 1
+            if groupCalls == 1 { return try await lateStale.wait() }
+            return staleBackend.proxyGroupSnapshotForHarness()
+        }
+        let latePoll = Task { @MainActor in await staleModel.load(backend: staleBackend) }
+        await waitForProxyCondition { lateStale.started }
+        staleModel.select("proxy-0", backend: staleBackend)
+        await waitForProxyCondition {
+            staleModel.pendingTag == nil && staleModel.group.selected == "proxy-0" && !staleModel.group.auto
+        }
+        lateStale.resume(oldGroup)
+        await latePoll.value
+        precondition(staleModel.group.selected == "proxy-0" && !staleModel.group.auto,
+                     "Late stale poll reverted confirmed pin")
+
+        // A stale success must not clear a newer selection error.
+        staleBackend.onProxyGroup = nil
+        staleBackend.onProxySelect = nil
+        let errorBackend = DemoBackend()
+        errorBackend.setProxyGroupForHarness(oldGroup)
+        let errorModel = ProxiesModel()
+        await errorModel.load(backend: errorBackend)
+        let staleBeforeError = SuspendedProxyGroupCall()
+        let failingSelect = SuspendedProxySelectCall()
+        var errorGroupCalls = 0
+        errorBackend.onProxyGroup = {
+            errorGroupCalls += 1
+            if errorGroupCalls == 1 { return try await staleBeforeError.wait() }
+            return errorBackend.proxyGroupSnapshotForHarness()
+        }
+        errorBackend.onProxySelect = { _ in try await failingSelect.wait() }
+        let staleErrorPoll = Task { @MainActor in await errorModel.load(backend: errorBackend) }
+        await waitForProxyCondition { staleBeforeError.started }
+        errorModel.select("proxy-1", backend: errorBackend)
+        await waitForProxyCondition { failingSelect.started && errorModel.pendingTag == "proxy-1" }
+        failingSelect.resume(throwing: CocoaError(.userCancelled))
+        await waitForProxyCondition { errorModel.pendingTag == nil && errorModel.errorMessage != nil }
+        let preservedError = errorModel.errorMessage
+        precondition(preservedError == CocoaError(.userCancelled).localizedDescription)
+        staleBeforeError.resume(oldGroup)
+        await staleErrorPoll.value
+        precondition(errorModel.errorMessage == preservedError, "Stale success cleared selection error")
+        precondition(
+            errorModel.group.selected == "proxy-0" && errorModel.group.auto,
+            "Failed pin must keep previous confirmed group"
+        )
+    }
+
+    @MainActor
+    private static func runProxyLayoutChecks() async {
+        let pins: [(String, ProxyGroup)] = [
+            ("12-pinned", proxyFixtureGroup(nodeCount: 12)),
+            ("many-pinned", proxyFixtureGroup(nodeCount: 80)),
+            ("12-auto-warning", proxyFixtureGroup(nodeCount: 12, warning: true)),
+            ("1-auto-warning-single", proxyFixtureGroup(nodeCount: 1, warning: true, available: false)),
+        ]
+        let sizes: [(String, CGSize)] = [
+            ("ordinary", CGSize(width: 1120, height: 760)),
+            ("compact", CGSize(width: 720, height: 680)),
+        ]
+        let requiredAppVerbs: Set<String> = ["APP-LIST", "APP-LIST-ROUTED", "APP-LIST-PROXIED"]
+
+        var baselineFitting: [String: CGSize] = [:]
+        for (fixtureName, group) in pins {
+            for (sizeName, size) in sizes {
+                let controlState = PreviewControlState()
+                let control = ControlClient(
+                    endpointProvider: { Self.fixtureEndpoint },
+                    transportOverride: { _, verb, _ in
+                        controlState.mark(verb)
+                        return Self.fixtureReply(for: verb)
+                    }
+                )
+                let backend = DemoBackend(appsReady: { controlState.hasAll(requiredAppVerbs) })
+                backend.setProxyGroupForHarness(group)
+                let store = LiveStore.previewSnapshot(
+                    backend: backend,
+                    status: DemoBackend.status,
+                    trafficSamples: DemoBackend.trafficSamples,
+                    totalUp: 4_821_540_864,
+                    totalDown: 18_704_842_752,
+                    connections: DemoBackend.connections.connRows,
+                    latency: DemoBackend.latency
+                )
+                let navigation = NavigationModel(selection: .proxies)
+                let content = RootView(navigation: navigation)
+                    .environmentObject(store)
+                    .environment(\.backend, backend)
+                    .environment(\.controlClient, control)
+                    .appTheme()
+                    .environment(\.controlActiveState, .key)
+                let hosting = NSHostingView(rootView: content)
+                let window = NSWindow(
+                    contentRect: NSRect(origin: .zero, size: size),
+                    styleMask: [.titled, .resizable, .closable, .miniaturizable],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.isReleasedWhenClosed = false
+                window.contentView = hosting
+                window.setContentSize(size)
+                await settleProxyHost(window: window, hosting: hosting)
+                await waitForProxyCondition { backend.proxyGroupCalls > 0 }
+                await settleProxyHost(window: window, hosting: hosting)
+
+                // Requested content size must be honored exactly at both
+                // ordinary and compact sizes, regardless of node count.
+                var actual = window.contentView?.bounds.size ?? .zero
+                precondition(
+                    abs(actual.width - size.width) <= 1 && abs(actual.height - size.height) <= 1,
+                    "\(fixtureName)/\(sizeName) content size \(actual) != \(size)"
+                )
+                let fitting = hosting.fittingSize
+                precondition(
+                    fitting.width <= 1400 && fitting.height <= 1100,
+                    "\(fixtureName)/\(sizeName) unbounded fittingSize \(fitting)"
+                )
+                precondition(
+                    window.contentMinSize.width <= 650 && window.contentMinSize.height <= 700,
+                    "\(fixtureName)/\(sizeName) inflated content minimum \(window.contentMinSize)"
+                )
+                if let base = baselineFitting[fixtureName] {
+                    precondition(
+                        abs(base.width - fitting.width) <= 2 && abs(base.height - fitting.height) <= 2,
+                        "\(fixtureName) fitting size varies with window size: \(base) vs \(fitting)"
+                    )
+                } else {
+                    baselineFitting[fixtureName] = fitting
+                }
+
+                let views = descendants(of: hosting)
+                let switches = views.compactMap { $0 as? NSSwitch }
+                precondition(!switches.isEmpty, "\(fixtureName)/\(sizeName): Auto switch missing")
+                precondition(
+                    switches[0].state == (group.auto ? .on : .off),
+                    "\(fixtureName)/\(sizeName): Auto control does not reflect group.auto"
+                )
+                let editableFields = views.compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+                let scrollViews = views.compactMap { $0 as? NSScrollView }
+                var controls: [NSView] = [switches[0]]
+                var listScroll: NSScrollView?
+                if group.available {
+                    precondition(!editableFields.isEmpty, "\(fixtureName)/\(sizeName): search field missing")
+                    precondition(!scrollViews.isEmpty, "\(fixtureName)/\(sizeName): node scroll view missing")
+                    let scroll = scrollViews.max { lhs, rhs in
+                        lhs.frame.width * lhs.frame.height < rhs.frame.width * rhs.frame.height
+                    }!
+                    listScroll = scroll
+                    controls.append(contentsOf: [editableFields[0], scroll])
+                }
+                for control in controls {
+                    let rect = control.convert(control.bounds, to: hosting)
+                    precondition(
+                        rect.width > 1 && rect.height > 1
+                            && rect.minX >= -1 && rect.minY >= -1
+                            && rect.maxX <= hosting.bounds.width + 1
+                            && rect.maxY <= hosting.bounds.height + 1,
+                        "\(fixtureName)/\(sizeName): control \(type(of: control)) not visible in bounds \(hosting.bounds): \(rect)"
+                    )
+                }
+                if fixtureName == "many-pinned", let listScroll {
+                    let documentHeight = listScroll.documentView?.bounds.height ?? 0
+                    let viewportHeight = listScroll.contentView.bounds.height
+                    precondition(
+                        documentHeight > viewportHeight + 8,
+                        "many-pinned/\(sizeName): node list is not independently scrollable (\(documentHeight) <= \(viewportHeight))"
+                    )
+                }
+
+                // Switching tabs must not alter the window frame.
+                let frameBeforeSwitch = window.frame
+                navigation.selection = .dashboard
+                await settleProxyHost(window: window, hosting: hosting)
+                precondition(
+                    abs(window.frame.width - frameBeforeSwitch.width) <= 0.5
+                        && abs(window.frame.height - frameBeforeSwitch.height) <= 0.5,
+                    "\(fixtureName)/\(sizeName): frame changed for Dashboard \(window.frame) vs \(frameBeforeSwitch)"
+                )
+                navigation.selection = .proxies
+                await settleProxyHost(window: window, hosting: hosting)
+                precondition(
+                    abs(window.frame.width - frameBeforeSwitch.width) <= 0.5
+                        && abs(window.frame.height - frameBeforeSwitch.height) <= 0.5,
+                    "\(fixtureName)/\(sizeName): frame changed returning to Proxies"
+                )
+                actual = window.contentView?.bounds.size ?? .zero
+                precondition(
+                    abs(actual.width - size.width) <= 1 && abs(actual.height - size.height) <= 1,
+                    "\(fixtureName)/\(sizeName): Proxies frame changed after tab return \(actual)"
+                )
+
+                // Shrink/grow through the reverse size while staying on the
+                // Proxies tab, then restore the target frame.
+                let alternate = sizeName == "compact"
+                    ? CGSize(width: 1120, height: 760)
+                    : CGSize(width: 720, height: 680)
+                window.setContentSize(alternate)
+                await settleProxyHost(window: window, hosting: hosting)
+                let alternateActual = window.contentView?.bounds.size ?? .zero
+                precondition(
+                    abs(alternateActual.width - alternate.width) <= 1
+                        && abs(alternateActual.height - alternate.height) <= 1,
+                    "\(fixtureName)/\(sizeName): reverse resize to \(alternate) got \(alternateActual)"
+                )
+                window.contentView = nil
+                window.close()
+            }
+        }
+
+        // The shared sidebar currently has its own (pre-existing) 671 pt
+        // minimum height, so additionally exercise the Proxies screen alone at
+        // a tight 720x520 viewport to prove the screen itself does not demand
+        // a tall window or hide its header/search/Auto controls.
+        let tightSize = CGSize(width: 720, height: 520)
+        for (fixtureName, group) in pins {
+            let backend = DemoBackend()
+            backend.setProxyGroupForHarness(group)
+            let store = LiveStore.previewSnapshot(
+                backend: backend,
+                status: DemoBackend.status,
+                trafficSamples: DemoBackend.trafficSamples,
+                totalUp: 0, totalDown: 0, connections: [], latency: .empty
+            )
+            let content = ProxiesScreen()
+                .environmentObject(store)
+                .environment(\.backend, backend)
+                .appTheme()
+            let hosting = NSHostingView(rootView: content)
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: tightSize),
+                styleMask: [.titled, .resizable, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.setContentSize(tightSize)
+            await settleProxyHost(window: window, hosting: hosting)
+            await waitForProxyCondition { backend.proxyGroupCalls > 0 }
+            await settleProxyHost(window: window, hosting: hosting)
+            let actual = window.contentView?.bounds.size ?? .zero
+            precondition(
+                abs(actual.width - tightSize.width) <= 1 && abs(actual.height - tightSize.height) <= 1,
+                "\(fixtureName)/tight content size \(actual) != \(tightSize)"
+            )
+            let views = descendants(of: hosting)
+            let switches = views.compactMap { $0 as? NSSwitch }
+            precondition(!switches.isEmpty, "\(fixtureName)/tight Auto switch missing")
+            precondition(
+                switches[0].state == (group.auto ? .on : .off),
+                "\(fixtureName)/tight Auto control does not reflect group.auto"
+            )
+            var controls: [NSView] = [switches[0]]
+            if group.available {
+                let editableFields = views.compactMap { $0 as? NSTextField }.filter { $0.isEditable }
+                let scrollViews = views.compactMap { $0 as? NSScrollView }
+                precondition(!editableFields.isEmpty && !scrollViews.isEmpty,
+                             "\(fixtureName)/tight missing search field or scroll view")
+                let listScroll = scrollViews.max {
+                    $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height
+                }!
+                controls.append(contentsOf: [editableFields[0], listScroll])
+                if fixtureName == "many-pinned" {
+                    precondition(
+                        (listScroll.documentView?.bounds.height ?? 0) > listScroll.contentView.bounds.height + 8,
+                        "many-pinned/tight node list is not independently scrollable"
+                    )
+                }
+            }
+            for control in controls {
+                let rect = control.convert(control.bounds, to: hosting)
+                precondition(
+                    rect.width > 1 && rect.height > 1
+                        && rect.minX >= -1 && rect.minY >= -1
+                        && rect.maxX <= hosting.bounds.width + 1
+                        && rect.maxY <= hosting.bounds.height + 1,
+                    "\(fixtureName)/tight control outside viewport: \(type(of: control)) \(rect) in \(hosting.bounds)"
+                )
+            }
+            window.contentView = nil
+            window.close()
+        }
+
+        if let pinned = baselineFitting["12-pinned"],
+           let many = baselineFitting["many-pinned"],
+           let warned = baselineFitting["12-auto-warning"],
+           let singleWarned = baselineFitting["1-auto-warning-single"] {
+            precondition(
+                abs(pinned.width - many.width) <= 2 && abs(pinned.height - many.height) <= 2,
+                "Node count changed fitting size: 12=\(pinned), many=\(many)"
+            )
+            for (label, fitting) in [("12-auto-warning", warned), ("1-auto-warning-single", singleWarned)] {
+                precondition(
+                    fitting.width <= pinned.width + 160 && fitting.height <= pinned.height + 80,
+                    "\(label) warning inflated fitting size: pinned=\(pinned), warned=\(fitting)"
+                )
+            }
+        } else {
+            preconditionFailure("Missing proxy layout fitting baselines")
+        }
+    }
+
+    private static func proxyFixtureGroup(
+        nodeCount: Int,
+        warning: Bool = false,
+        available: Bool = true
+    ) -> ProxyGroup {
+        let longName = "Zürich edge " + String(repeating: "primary-segment-", count: 18) + "endpoint"
+        let longError = "dial tcp 198.51.100.23:443: i/o timeout "
+            + String(repeating: "reality-handshake-diagnostic ", count: 14)
+        var members: [ProxyGroupMember] = []
+        for index in 0..<nodeCount {
+            let long = index == 1 || index == nodeCount - 1
+            let name = long ? "\(longName) #\(index)" : "Region \(index + 1) — edge node"
+            let hasError = nodeCount > 1 && (index == 2 || index == nodeCount - 1)
+            members.append(
+                ProxyGroupMember(
+                    tag: "proxy-\(index)",
+                    index: index,
+                    name: name,
+                    delay: hasError ? 0 : 24 + (index * 17) % 280,
+                    error: hasError ? "\(longError) row \(index)" : nil
+                )
+            )
+        }
+        if warning {
+            let selected = members[min(1, members.count - 1)].tag
+            return ProxyGroup(
+                available: available,
+                auto: true,
+                selected: selected,
+                members: members,
+                warning: "Pinned server proxy-removed is no longer configured; traffic moved to automatic selection. "
+                    + String(repeating: "Choose another node if you want a fixed server. ", count: 12)
+            )
+        }
+        return ProxyGroup(
+            available: true, auto: false, selected: "proxy-1", members: members
+        )
+    }
+
+    private static func descendants(of view: NSView) -> [NSView] {
+        view.subviews + view.subviews.flatMap { descendants(of: $0) }
+    }
+}
+
+/// Suspends one synthetic proxyGroup fetch until the test resumes it.
+@MainActor
+private final class SuspendedProxyGroupCall {
+    private(set) var started = false
+    private var continuation: CheckedContinuation<ProxyGroup, Error>?
+
+    func wait() async throws -> ProxyGroup {
+        started = true
+        return try await withCheckedThrowingContinuation { continuation = $0 }
+    }
+
+    func resume(_ group: ProxyGroup) {
+        continuation?.resume(returning: group)
+        continuation = nil
+    }
+}
+
+/// Suspends one synthetic proxySelect mutation until the test resumes it.
+@MainActor
+private final class SuspendedProxySelectCall {
+    private(set) var started = false
+    private var continuation: CheckedContinuation<Void, Error>?
+
+    func wait() async throws {
+        started = true
+        try await withCheckedThrowingContinuation { continuation = $0 }
+    }
+
+    func resume() {
+        continuation?.resume()
+        continuation = nil
+    }
+
+    func resume(throwing error: Error) {
+        continuation?.resume(throwing: error)
+        continuation = nil
+    }
 }
 
 /// A borderless screenshot canvas has no title bar to make it key by default.
@@ -742,6 +1331,10 @@ private final class DemoBackend: Backend {
     private var didReadSystemProxy = false
     private var didReadSystemProxyConfig = false
     private(set) var proxyGroupCalls = 0
+    private(set) var proxySelectCalls = 0
+    private(set) var proxySelectTags: [String] = []
+    var onProxyGroup: (@MainActor () async throws -> ProxyGroup)?
+    var onProxySelect: (@MainActor (String) async throws -> Void)?
     private(set) var keysGetCalls = 0
     private(set) var subListCalls = 0
     private(set) var connectionsDetailCalls = 0
@@ -901,16 +1494,34 @@ private final class DemoBackend: Backend {
         return previewConnections
     }
     func closeConnection(_ id: String) async throws {}
+    func setProxyGroupForHarness(_ group: ProxyGroup) {
+        currentProxyGroup = group
+    }
+
+    func proxyGroupSnapshotForHarness() -> ProxyGroup {
+        currentProxyGroup
+    }
+
     func proxyGroup() async throws -> ProxyGroup {
         proxyGroupCalls += 1
+        if let onProxyGroup { return try await onProxyGroup() }
         return currentProxyGroup
     }
     func proxySelect(_ tag: String) async throws {
+        proxySelectCalls += 1
+        proxySelectTags.append(tag)
+        if let onProxySelect { try await onProxySelect(tag) }
         if tag == "auto" {
             currentProxyGroup.auto = true
+            currentProxyGroup.warning = ""
+            if currentProxyGroup.selected.isEmpty
+                || !currentProxyGroup.members.contains(where: { $0.tag == currentProxyGroup.selected }) {
+                currentProxyGroup.selected = currentProxyGroup.members.first?.tag ?? ""
+            }
         } else if currentProxyGroup.members.contains(where: { $0.tag == tag }) {
             currentProxyGroup.auto = false
             currentProxyGroup.selected = tag
+            currentProxyGroup.warning = ""
         }
     }
     func keysGet() async throws -> [String] {

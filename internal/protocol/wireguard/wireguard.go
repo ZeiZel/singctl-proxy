@@ -69,6 +69,35 @@ func (*Module) Descriptor() protocol.Descriptor {
 	}
 }
 
+// NodeFingerprints keys the pinned server on the first peer's real endpoint
+// plus exact and structural (non-key) configuration, never its label.
+func (*Module) NodeFingerprints(p protocol.Profile) protocol.Fingerprints {
+	params, ok := p.Params.(Params)
+	if !ok {
+		return protocol.Fingerprints{}
+	}
+	exactParams := params
+	exactParams.Peers = append([]Peer(nil), params.Peers...)
+	for i := range exactParams.Peers {
+		exactParams.Peers[i].EndpointHost = protocol.NormalizeNodeHost(exactParams.Peers[i].EndpointHost)
+	}
+	host, port := "", 0
+	if len(params.Peers) > 0 {
+		host, port = protocol.NormalizeNodeHost(params.Peers[0].EndpointHost), params.Peers[0].EndpointPort
+	}
+	var structural []string
+	structural = append(structural, fmt.Sprint(params.Address), fmt.Sprint(params.MTU), fmt.Sprint(params.ListenPort))
+	for _, peer := range params.Peers {
+		structural = append(structural,
+			protocol.NormalizeNodeHost(peer.EndpointHost), fmt.Sprint(peer.EndpointPort),
+			fmt.Sprint(peer.AllowedIPs), fmt.Sprint(peer.PersistentKeepalive))
+	}
+	return protocol.EndpointFingerprints(p.Protocol, host, port,
+		fmt.Sprintf("%#v", exactParams),
+		protocol.JoinIdentityParts(structural...),
+	)
+}
+
 // Sniff implements protocol.Sniffer. It is deliberately conservative: it only
 // recognises input that contains a bare "[Interface]" section header (case-
 // insensitive, WireGuard keys generally are), never arbitrary text — a false

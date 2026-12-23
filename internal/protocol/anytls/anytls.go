@@ -64,6 +64,23 @@ func (Module) Descriptor() protocol.Descriptor {
 	}
 }
 
+// NodeFingerprints keys the pinned server on its real endpoint plus exact and
+// structural (non-credential) configuration, never its label.
+func (Module) NodeFingerprints(p protocol.Profile) protocol.Fingerprints {
+	params, ok := p.Params.(Params)
+	if !ok {
+		return protocol.Fingerprints{}
+	}
+	exactParams := params
+	exactParams.Host = ""
+	exactParams.Port = 0
+	tls := params.TLS
+	return protocol.EndpointFingerprints(p.Protocol, params.Host, int(params.Port),
+		fmt.Sprintf("%#v", exactParams),
+		protocol.JoinIdentityParts(tls.ServerName, tls.Fingerprint, fmt.Sprint(tls.ALPN), fmt.Sprint(tls.Insecure)),
+	)
+}
+
 // Parse parses an anytls:// share link. It only validates structure; it does
 // not contact the network or verify keys.
 //

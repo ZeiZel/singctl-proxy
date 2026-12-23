@@ -337,6 +337,14 @@ struct RootView: View {
         _navigation = StateObject(wrappedValue: NavigationModel(selection: initialSection))
     }
 
+    /// Allows the preview harness (or another host) to drive tab switches on
+    /// the same shared navigation model.
+    #if SCREENSHOT_HARNESS
+    init(navigation: NavigationModel) {
+        _navigation = StateObject(wrappedValue: navigation)
+    }
+    #endif
+
     var body: some View {
         HStack(spacing: 0) {
             SidebarView(selection: $navigation.selection)

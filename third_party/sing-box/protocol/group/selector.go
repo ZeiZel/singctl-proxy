@@ -3,6 +3,7 @@ package group
 import (
 	"context"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -42,6 +43,12 @@ type Selector struct {
 	selected                     common.TypedValue[adapter.Outbound]
 	interruptGroup               *interrupt.Group
 	interruptExternalConnections bool
+	// access orders manual selection (generation bump + interrupting old
+	// sessions) against tracked DialContext/ListenPacket registration. When
+	// InterruptExistConnections is disabled the legacy handler path is kept
+	// unchanged and does not use this tracking.
+	access     sync.Mutex
+	generation uint64
 }
 
 func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.SelectorOutboundOptions) (adapter.Outbound, error) {
@@ -124,9 +131,17 @@ func (s *Selector) SelectOutbound(tag string) bool {
 	if !loaded {
 		return false
 	}
+	s.access.Lock()
 	if s.selected.Swap(detour) == detour {
+		s.access.Unlock()
 		return true
 	}
+	s.generation++
+	// Interrupt while still holding access so a tracked dial cannot register
+	// a connection between the switch and the close pass. Any dial still in
+	// flight sees the changed generation after it returns and closes itself.
+	s.interruptGroup.Interrupt(s.interruptExternalConnections)
+	s.access.Unlock()
 	if s.Tag() != "" {
 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
 		if cacheFile != nil {
@@ -136,44 +151,96 @@ func (s *Selector) SelectOutbound(tag string) bool {
 			}
 		}
 	}
-	s.interruptGroup.Interrupt(s.interruptExternalConnections)
 	return true
 }
 
 func (s *Selector) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	conn, err := s.selected.Load().DialContext(ctx, network, destination)
+	if !s.interruptExternalConnections {
+		// Legacy behavior when interrupt_exist_connections is disabled:
+		// preserve the original wrapping/selection semantics unchanged.
+		conn, err := s.selected.Load().DialContext(ctx, network, destination)
+		if err != nil {
+			return nil, err
+		}
+		return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	}
+	s.access.Lock()
+	generation := s.generation
+	selected := s.selected.Load()
+	s.access.Unlock()
+	conn, err := selected.DialContext(ctx, network, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	s.access.Lock()
+	if s.generation != generation {
+		s.access.Unlock()
+		_ = conn.Close()
+		return nil, E.New("selector changed during dial")
+	}
+	wrapped := s.interruptGroup.NewConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
+	s.access.Unlock()
+	return wrapped, nil
 }
 
 func (s *Selector) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	conn, err := s.selected.Load().ListenPacket(ctx, destination)
+	if !s.interruptExternalConnections {
+		conn, err := s.selected.Load().ListenPacket(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
+		return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	}
+	s.access.Lock()
+	generation := s.generation
+	selected := s.selected.Load()
+	s.access.Unlock()
+	conn, err := selected.ListenPacket(ctx, destination)
 	if err != nil {
 		return nil, err
 	}
-	return s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx)), nil
+	s.access.Lock()
+	if s.generation != generation {
+		s.access.Unlock()
+		_ = conn.Close()
+		return nil, E.New("selector changed during listen")
+	}
+	wrapped := s.interruptGroup.NewPacketConn(conn, interrupt.IsExternalConnectionFromContext(ctx))
+	s.access.Unlock()
+	return wrapped, nil
 }
 
 func (s *Selector) NewConnectionEx(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 	selected := s.selected.Load()
-	if outboundHandler, isHandler := selected.(adapter.ConnectionHandlerEx); isHandler {
-		outboundHandler.NewConnectionEx(ctx, conn, metadata, onClose)
-	} else {
-		s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
+	if !s.interruptExternalConnections {
+		// Legacy behavior: delegate to the selected handler exactly as before
+		// when interrupt_exist_connections is disabled.
+		if outboundHandler, isHandler := selected.(adapter.ConnectionHandlerEx); isHandler {
+			outboundHandler.NewConnectionEx(ctx, conn, metadata, onClose)
+		} else {
+			s.connection.NewConnection(ctx, selected, conn, metadata, onClose)
+		}
+		return
 	}
+	// Tracked path: let the connection manager dial through this selector so
+	// the remote connection is wrapped in s.interruptGroup and a later manual
+	// SelectOutbound can retire this session.
+	s.connection.NewConnection(ctx, s, conn, metadata, onClose)
 }
 
 func (s *Selector) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
 	ctx = interrupt.ContextWithIsExternalConnection(ctx)
 	selected := s.selected.Load()
-	if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandlerEx); isHandler {
-		outboundHandler.NewPacketConnectionEx(ctx, conn, metadata, onClose)
-	} else {
-		s.connection.NewPacketConnection(ctx, selected, conn, metadata, onClose)
+	if !s.interruptExternalConnections {
+		if outboundHandler, isHandler := selected.(adapter.PacketConnectionHandlerEx); isHandler {
+			outboundHandler.NewPacketConnectionEx(ctx, conn, metadata, onClose)
+		} else {
+			s.connection.NewPacketConnection(ctx, selected, conn, metadata, onClose)
+		}
+		return
 	}
+	s.connection.NewPacketConnection(ctx, s, conn, metadata, onClose)
 }
 
 func (s *Selector) NewDirectRouteConnection(metadata adapter.InboundContext, routeContext tun.DirectRouteContext, timeout time.Duration) (tun.DirectRouteDestination, error) {

@@ -299,13 +299,18 @@ type URLTestOutbound struct {
 	IdleTimeout string   `json:"idle_timeout,omitempty"`
 }
 
-// SelectorOutbound is a manual group (kept for completeness / future manual
-// server selection from the TUI).
+// SelectorOutbound is a manual group. singctl pins one real server through
+// it while keeping the urltest "auto" group available as an explicit choice.
+// InterruptExistConnections retires sessions established under the previous
+// selection when the selector changes; the vendored selector also routes every
+// inbound connection through its interrupt group (see selector.go) so this is
+// not bypassed by ConnectionHandlerEx outbounds.
 type SelectorOutbound struct {
-	Type      string   `json:"type"` // "selector"
-	Tag       string   `json:"tag"`
-	Outbounds []string `json:"outbounds"`
-	Default   string   `json:"default,omitempty"`
+	Type                      string   `json:"type"` // "selector"
+	Tag                       string   `json:"tag"`
+	Outbounds                 []string `json:"outbounds"`
+	Default                   string   `json:"default,omitempty"`
+	InterruptExistConnections bool     `json:"interrupt_exist_connections,omitempty"`
 }
 
 type TLS struct {

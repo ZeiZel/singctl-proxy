@@ -4,6 +4,7 @@
 package profile
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +87,85 @@ func (s *Store) LoadVPNFailClosed() (bool, error) {
 
 func (s *Store) vpnFailClosedPath() string {
 	return filepath.Join(s.dir, "vpn-fail-closed")
+}
+
+// proxyPinPath stores the opaque node identity of the user's pinned proxy
+// server (never a proxy-N index and never a share link/credential). Empty or
+// missing means automatic selection, keeping 1.17.0's default behavior.
+func (s *Store) proxyPinPath() string {
+	return filepath.Join(s.dir, "proxy-pin")
+}
+
+// AtomicFileFS is an optional capability used for the proxy-pin marker so its
+// replacement is atomic and ownership is changed on the open file descriptor
+// (never through a user-controlled path or a followed symlink).
+type AtomicFileFS interface {
+	WriteFileAtomic(name string, data []byte, perm os.FileMode, uid, gid int) error
+}
+
+// validProxyPinToken accepts only the actual persisted opaque format: exactly
+// 128 lower-case hex characters (exact + structural/zero halves). No plaintext
+// credential, host, label or legacy 64-hex coarse token can pass.
+func validProxyPinToken(identity string) bool {
+	if len(identity) != 128 {
+		return false
+	}
+	for _, r := range identity {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// SaveProxyPin persists the opaque pinned-node identity in the private profile
+// directory. An empty identity clears the pin (explicit automatic selection)
+// by removing the marker; it never leaves an empty file that could be mistaken
+// for a selection.
+func (s *Store) SaveProxyPin(identity string) error {
+	identity = strings.TrimSpace(identity)
+	if identity == "" {
+		if err := s.fs.Remove(s.proxyPinPath()); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if !validProxyPinToken(identity) {
+		return fmt.Errorf("profile: invalid proxy pin identity")
+	}
+	if err := s.fs.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	if atomicFS, ok := s.fs.(AtomicFileFS); ok {
+		return atomicFS.WriteFileAtomic(s.proxyPinPath(), []byte(identity), 0o600, s.uid, s.gid)
+	}
+	if err := s.fs.WriteFile(s.proxyPinPath(), []byte(identity), 0o600); err != nil {
+		return err
+	}
+	_ = s.fs.Chown(s.dir, s.uid, s.gid)
+	_ = s.fs.Chown(s.proxyPinPath(), s.uid, s.gid)
+	return nil
+}
+
+// LoadProxyPin returns the persisted opaque pinned-node identity, or "" when
+// no pin has been saved (the default). A malformed value is reported as an
+// error without echoing its contents; callers leave automatic selection on.
+func (s *Store) LoadProxyPin() (string, error) {
+	data, err := s.fs.ReadFile(s.proxyPinPath())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	identity := strings.TrimSpace(string(data))
+	if identity == "" {
+		return "", nil
+	}
+	if !validProxyPinToken(identity) {
+		return "", fmt.Errorf("profile: invalid persisted proxy pin identity")
+	}
+	return identity, nil
 }
 
 // LoadAutostartMode returns the persisted autostart mode, or "off" if none has

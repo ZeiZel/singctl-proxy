@@ -148,6 +148,27 @@ func (Module) Descriptor() protocol.Descriptor {
 	}
 }
 
+// NodeFingerprints keys the pinned server on its real endpoint plus exact and
+// structural (non-credential) configuration, never its label.
+func (Module) NodeFingerprints(p protocol.Profile) protocol.Fingerprints {
+	params, ok := p.Params.(Params)
+	if !ok {
+		return protocol.Fingerprints{}
+	}
+	exactParams := params
+	exactParams.Host = ""
+	exactParams.Port = 0
+	tls := params.TLS
+	tr := params.Transport
+	return protocol.EndpointFingerprints(p.Protocol, params.Host, int(params.Port),
+		fmt.Sprintf("%#v", exactParams),
+		protocol.JoinIdentityParts(string(params.Security),
+			tls.ServerName, tls.Fingerprint, fmt.Sprint(tls.ALPN), fmt.Sprint(tls.Insecure),
+			fmt.Sprint(params.AlterID), params.Encryption,
+			string(tr.Type), tr.ServiceName, tr.Path, fmt.Sprint(tr.Host), tr.HeaderType),
+	)
+}
+
 // Parse parses a vmess:// share link. It only validates structure; it does
 // not contact the network or verify keys.
 func (Module) Parse(raw string) (protocol.Profile, error) {

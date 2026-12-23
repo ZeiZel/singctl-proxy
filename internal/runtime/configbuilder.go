@@ -14,21 +14,25 @@ import (
 // ClashAPI, if set, enables sing-box's Clash API (connection observability +
 // per-server latency). URLTest tunes the multi-server failover group.
 type ProfileConfigBuilder struct {
-	Registry *protocol.Registry
-	Profiles []protocol.Profile
-	LogPath  string
-	LogLevel string // sing-box log level; "" means "warn" (quiet — avoids the per-connection info firehose)
-	Ports    singbox.Ports
-	ClashAPI *singbox.ClashAPI
-	URLTest  singbox.URLTestParams
+	Registry   *protocol.Registry
+	Profiles   []protocol.Profile
+	LogPath    string
+	LogLevel   string // sing-box log level; "" means "warn" (quiet — avoids the per-connection info firehose)
+	Ports      singbox.Ports
+	ClashAPI   *singbox.ClashAPI
+	URLTest    singbox.URLTestParams
+	PinTag     string
+	ForceGroup bool
 }
 
 func (b ProfileConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
 	cfg, err := singbox.GenerateProxyConfigOpts(b.Registry, b.Profiles, singbox.ProxyOpts{
-		PhysIface: physIface,
-		Ports:     b.Ports,
-		ClashAPI:  b.ClashAPI,
-		URLTest:   b.URLTest,
+		PhysIface:  physIface,
+		Ports:      b.Ports,
+		ClashAPI:   b.ClashAPI,
+		URLTest:    b.URLTest,
+		PinTag:     b.PinTag,
+		ForceGroup: b.ForceGroup,
 	})
 	if err != nil {
 		return nil, err

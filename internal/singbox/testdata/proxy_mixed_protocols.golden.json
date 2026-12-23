@@ -122,7 +122,8 @@
         "proxy-1",
         "proxy-2"
       ],
-      "default": "auto"
+      "default": "auto",
+      "interrupt_exist_connections": true
     },
     {
       "type": "direct",

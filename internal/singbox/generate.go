@@ -112,6 +112,14 @@ type ProxyOpts struct {
 	Ports     Ports         // local listen ports (zero = defaults)
 	ClashAPI  *ClashAPI     // non-nil enables the Clash API + process-search logging
 	URLTest   URLTestParams // failover group settings (used only with >1 server)
+	// PinTag is the resolved selector member tag ("proxy-N") for a durable
+	// pinned node. When set, the generated selector defaults to it (before any
+	// traffic starts) and traffic never falls back to auto/urltest on failure.
+	PinTag string
+	// ForceGroup keeps the selector group (default auto) even with one loaded
+	// server. Used while a missing-pin warning is active so the single
+	// remaining server is still reported as automatic (no fake pin).
+	ForceGroup bool
 	// Firewall is the persisted rule set from internal/firewall (F6 item 5).
 	// A nil/empty slice adds nothing at all to the generated config — no
 	// "block" outbound, no extra route rules — which is what keeps every
@@ -259,12 +267,12 @@ func dedupeHosts(hosts []string) []string {
 // instance never contains a tun inbound.
 //
 // With one profile its node is tagged "proxy" directly (byte-identical to the
-// historical config). With several, each is tagged "proxy-0..N" and a "proxy"
-// urltest group latency-tests them and routes through the fastest reachable
-// one — so route.final ("proxy") and the DNS detour are unchanged. A profile
-// whose module declares KindEndpoint (WireGuard) lands in the sibling
-// "endpoints" array instead of "outbounds"; either way its tag joins the same
-// failover group.
+// historical config), unless PinTag or ForceGroup asks for the selector group.
+// With several (or a forced group), each server is tagged "proxy-0..N" and a
+// "proxy" selector defaults to the urltest "auto" group (or to PinTag) — so
+// route.final ("proxy") and the DNS detour are unchanged. A profile whose
+// module declares KindEndpoint (WireGuard) lands in the sibling "endpoints"
+// array instead of "outbounds"; either way its tag joins the same group.
 func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile, opts ProxyOpts) (Config, error) {
 	if len(profiles) == 0 {
 		return Config{}, fmt.Errorf("singbox: at least one profile is required")
@@ -287,7 +295,7 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 	// plain internet works) sidesteps both.
 	var bootHosts []string
 
-	multi := len(profiles) > 1
+	multi := len(profiles) > 1 || opts.PinTag != "" || opts.ForceGroup
 	tags := make([]string, 0, len(profiles))
 	for i, p := range profiles {
 		tag := proxyTag
@@ -308,14 +316,32 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 			Type: "urltest", Tag: autoTag, Outbounds: tags,
 			URL: ut.URL, Interval: ut.Interval, Tolerance: ut.Tolerance,
 		})
-		// The selector is what "proxy" resolves to. Its default is the urltest
-		// group, so behaviour is unchanged until the user picks a server; the
-		// Clash API switches the active member live, without rebuilding the
-		// config or dropping the running proxy.
+		selectorOutbounds := append([]string{autoTag}, tags...)
+		defaultTag := autoTag
+		if opts.PinTag != "" {
+			found := false
+			for _, tag := range tags {
+				if tag == opts.PinTag {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return Config{}, fmt.Errorf("singbox: pinned tag %q is not a loaded server", opts.PinTag)
+			}
+			defaultTag = opts.PinTag
+		}
+		// The selector is what "proxy" resolves to. Its default is applied in
+		// Selector.Start before any inbound accepts traffic: auto with no pin,
+		// or the resolved server tag when pinned (no transient auto and no ping
+		// fallback). The Clash API switches the active member live, without
+		// rebuilding the config; interrupt_exist_connections retires sessions
+		// on the old member when that manual switch happens.
 		outbounds = append(outbounds, SelectorOutbound{
 			Type: "selector", Tag: proxyTag,
-			Outbounds: append([]string{autoTag}, tags...),
-			Default:   autoTag,
+			Outbounds:                 selectorOutbounds,
+			Default:                   defaultTag,
+			InterruptExistConnections: true,
 		})
 		bootHosts = append(bootHosts, probeHost(ut.URL))
 	}

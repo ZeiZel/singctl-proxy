@@ -120,19 +120,50 @@ struct ProxyGroup: Codable, Equatable {
     var auto: Bool
     var selected: String
     var members: [ProxyGroupMember]
+    /// Additive optional diagnostic from newer daemons (for example, a
+    /// removed pin whose traffic moved to automatic selection). Empty/absent
+    /// against older daemons.
+    var warning: String
 
-    static let empty = ProxyGroup(available: false, auto: true, selected: "", members: [])
+    init(
+        available: Bool,
+        auto: Bool,
+        selected: String,
+        members: [ProxyGroupMember],
+        warning: String = ""
+    ) {
+        self.available = available
+        self.auto = auto
+        self.selected = selected
+        self.members = members
+        self.warning = warning
+    }
+
+    static let empty = ProxyGroup(available: false, auto: false, selected: "", members: [])
 }
 
 /// Daemons up to 1.13.2 send `"members": null` in single-server mode; treat a
 /// missing or null list as empty. In an extension so the memberwise init stays.
 extension ProxyGroup {
+    private enum CodingKeys: String, CodingKey {
+        case available, auto, selected, members, warning
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         available = try c.decode(Bool.self, forKey: .available)
         auto = try c.decode(Bool.self, forKey: .auto)
         selected = try c.decode(String.self, forKey: .selected)
         members = try c.decodeIfPresent([ProxyGroupMember].self, forKey: .members) ?? []
+        warning = try c.decodeIfPresent(String.self, forKey: .warning) ?? ""
+    }
+
+    /// The member that actually receives traffic when `selected` resolves to
+    /// a live member. Warned automatic switches still resolve to the new
+    /// effective node; a stale tag never invents one.
+    var effectiveMember: ProxyGroupMember? {
+        guard !selected.isEmpty else { return nil }
+        return members.first { $0.tag == selected }
     }
 }
 

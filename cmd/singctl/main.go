@@ -940,7 +940,7 @@ func main() {
 	// Persist the profile + log file under the real user's home (chowned back),
 	// and remember the last link. In headless --logs mode the log path stays
 	// empty so sing-box writes to the console instead of the file.
-	var savedLink, logPath string
+	var savedLink, savedPin, logPath string
 	var store *profile.Store
 	if configDir != "" {
 		homeDir := filepath.Dir(filepath.Dir(configDir)) // <home>/.config/singctl → <home>
@@ -960,8 +960,13 @@ func main() {
 		}
 
 		store = profile.NewStore(profile.OSFS{}, homeDir, realUID, realGID)
-		if !c.keys.noSave {
-			executor.SetSaver(store.Save)
+		// Read the stored pin now, but do NOT restore it into the executor yet:
+		// --sub bootstrap below may rebuild the runtime from an incomplete
+		// subscription set before the saved manual profile is combined below.
+		if pin, err := store.LoadProxyPin(); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: load persisted proxy selection:", err)
+		} else {
+			savedPin = pin
 		}
 		executor.SetIntroHook(store.MarkIntroSeen)
 		if l, err := store.Load(); err == nil {
@@ -1057,23 +1062,15 @@ func main() {
 	// failure here is a warning, not a fatal: the run may still be viable on
 	// manual keys or on previously cached subscription servers, and the
 	// "nothing to run" case is reported by runHeadless with a better message.
-	for _, u := range c.keys.subscriptions() {
-		known := false
-		for _, existing := range executor.Subscriptions() {
-			if existing.URL == u {
-				known = true
-				break
-			}
-		}
-		if known {
-			continue
-		}
-		addCtx, cancelAdd := context.WithTimeout(context.Background(), 30*time.Second)
-		if err := executor.AddSubscription(addCtx, u); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: subscription %s: %v\n", u, err)
-		}
-		cancelAdd()
-	}
+	bootstrapSubscriptions(executor, c.keys.subscriptions())
+
+	// Only now install the profile/pin persistence hooks and restore the
+	// stored pin. During --sub bootstrap above the manual profile has not been
+	// loaded yet: installing the saver earlier let AddSubscription's reload
+	// overwrite profile.txt with an empty manual set, and restoring the pin
+	// earlier let an intermediate subscription list look like the pinned node
+	// disappeared. Both now happen before the first combined LoadLink.
+	restoreStartupPersistence(executor, store, c.keys.noSave, savedPin)
 
 	// flag/env key overrides the saved profile.
 	initialLink := strings.TrimSpace(c.keys.combined())
@@ -1161,6 +1158,47 @@ func main() {
 	if err := runHeadless(ctx, executor, notes, initialLink, c); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
+	}
+}
+
+// bootstrapSubscriptions registers/fetches startup --sub URLs before the
+// persisted profile is loaded and before profile/pin persistence hooks are
+// installed. A fetch failure is a warning, not fatal: manual keys or cached
+// subscription servers may still be viable.
+func bootstrapSubscriptions(executor *app.Executor, urls []string) {
+	for _, u := range urls {
+		known := false
+		for _, existing := range executor.Subscriptions() {
+			if existing.URL == u {
+				known = true
+				break
+			}
+		}
+		if known {
+			continue
+		}
+		addCtx, cancelAdd := context.WithTimeout(context.Background(), 30*time.Second)
+		if err := executor.AddSubscription(addCtx, u); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: subscription %s: %v\n", u, err)
+		}
+		cancelAdd()
+	}
+}
+
+// restoreStartupPersistence runs only after --sub bootstrap and before the
+// first combined LoadLink: install the profile/pin savers (unless --no-save)
+// and restore the stored pin identity so intermediate incomplete lists never
+// clear it and never overwrite the saved manual profile.
+func restoreStartupPersistence(executor *app.Executor, store *profile.Store, noSave bool, savedPin string) {
+	if store == nil {
+		return
+	}
+	if !noSave {
+		executor.SetSaver(store.Save)
+		executor.SetProxyPinSaver(store.SaveProxyPin)
+	}
+	if savedPin != "" {
+		executor.RestoreProxyPin(savedPin)
 	}
 }
 

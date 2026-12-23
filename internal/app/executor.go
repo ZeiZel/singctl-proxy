@@ -58,9 +58,20 @@ type Executor struct {
 	routes   runtime.RouteController
 	notes    chan any
 
-	mu    sync.Mutex
-	mgr   *runtime.Manager
-	links []string // EFFECTIVE share links currently loaded (priority order)
+	mu           sync.Mutex
+	mgr          *runtime.Manager
+	links        []string // EFFECTIVE share links currently loaded (priority order)
+	gen          uint64   // increments whenever mgr/links are swapped
+	groupActive  bool     // the generated config has a selector group
+	proxyWarning string   // visible PROXY-GROUP notice until next explicit selection
+
+	// Durable manual proxy selection (real-node identity, not proxy-N index).
+	// pinMu guards only the desired identity and persistence hook; the active
+	// resolved state above is published under mu alongside links/mgr so
+	// PROXY-GROUP and reloads see a consistent generation.
+	pinMu    sync.Mutex
+	pinID    string
+	pinSaver func(string) error
 
 	// subMu guards the two inputs the effective link set is computed from:
 	// the keys the user entered by hand, and the subscriptions singctl fetches
@@ -294,6 +305,90 @@ func (e *Executor) SetSaver(fn func(string) error) {
 	e.cfgMu.Lock()
 	defer e.cfgMu.Unlock()
 	e.save = fn
+}
+
+// SetProxyPinSaver registers the persistence hook for the durable pinned-node
+// identity. main installs it only when --no-save is absent, so a --no-save run
+// still applies and remembers a selection in memory for its own lifetime but
+// never writes it to the profile Store.
+func (e *Executor) SetProxyPinSaver(fn func(string) error) {
+	e.pinMu.Lock()
+	defer e.pinMu.Unlock()
+	e.pinSaver = fn
+}
+
+// RestoreProxyPin seeds the desired pinned-node identity from the private
+// profile Store at startup. It performs no I/O and does not persist; the
+// identity is resolved against the profile set on the next reload/start.
+func (e *Executor) RestoreProxyPin(identity string) {
+	identity = strings.TrimSpace(identity)
+	if identity != "" && !protocol.ValidIdentityToken(identity) {
+		// Only the actual 128 lower-case hex persisted format is accepted;
+		// no released pre-fingerprint/coarse format exists in 1.17.0.
+		return
+	}
+	e.pinMu.Lock()
+	e.pinID = identity
+	e.pinMu.Unlock()
+}
+
+// proxyPinState returns the desired identity and its persistence hook.
+func (e *Executor) proxyPinState() (string, func(string) error) {
+	e.pinMu.Lock()
+	defer e.pinMu.Unlock()
+	return e.pinID, e.pinSaver
+}
+
+func (e *Executor) proxyPinID() string {
+	id, _ := e.proxyPinState()
+	return id
+}
+
+// resolvePinnedTag maps a persisted opaque identity onto the current profile
+// order using exact matching first, then an unambiguous structural credential
+// rotation. Multiple matching profiles are never resolved by position. It also
+// returns a rebase token when the persisted format must be updated before a
+// restart: a unique rotation rebases to the new exact fingerprint, while a
+// newly-shared structural fingerprint downgrades to exact-only so a sibling
+// with different credentials can never be selected if the pinned node leaves.
+func resolvePinnedTag(reg *protocol.Registry, profiles []protocol.Profile, identity string) (tag string, missing bool, rebase string) {
+	if identity == "" {
+		return "", false, ""
+	}
+	idx, kind, ok := reg.MatchNodeIdentityKind(identity, profiles)
+	if !ok {
+		return "", true, ""
+	}
+	desired := reg.SelectionIdentityToken(profiles[idx], profiles)
+	switch kind {
+	case protocol.IdentityMatchStructural:
+		if desired != "" && desired != identity {
+			rebase = desired
+		}
+	case protocol.IdentityMatchExact:
+		if identity[64:] != protocol.ExactOnlyStructural && strings.HasSuffix(desired, protocol.ExactOnlyStructural) {
+			rebase = desired
+		}
+	}
+	return proxyServerTag(idx), false, rebase
+}
+
+// setActivePin records the selection that the live selector now represents
+// and acknowledges/clears any previous missing-pin warning. The desired
+// identity is only updated after the live switch succeeds.
+func (e *Executor) setActivePin(identity string) {
+	e.pinMu.Lock()
+	e.pinID = identity
+	e.pinMu.Unlock()
+	e.mu.Lock()
+	e.proxyWarning = ""
+	e.mu.Unlock()
+}
+
+func (e *Executor) proxyWarningSnapshot() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.proxyWarning
 }
 
 // SetIntroHook registers the hook that records the first-run intro as seen
@@ -533,16 +628,60 @@ func (e *Executor) applyEffective(ctx context.Context) error {
 		_ = old.Shutdown(ctx)
 	}
 	// Snapshot the tunables under cfgMu (never held across mgr work / mu).
+	// Resolve the durable pin against THIS profile order before building the
+	// config, so the selector's default is the pinned real server from the
+	// first byte of generated config (no transient auto). If the pinned node
+	// disappeared from this non-empty, successfully updated profile set,
+	// clear the persisted/in-memory pin, switch to Auto and publish a visible
+	// warning until the user makes the next explicit selection.
+	pinID, pinSaver := e.proxyPinState()
+	pinTag, pinMissing, rebasePin := resolvePinnedTag(e.registry, profiles, pinID)
+	if !pinMissing && rebasePin != "" && rebasePin != pinID {
+		// Rebase before any restart can read the old token: unique rotations
+		// record the new exact fingerprint; shared structural fingerprints drop
+		// to exact-only so removal of the pinned node can never fall back to a
+		// sibling with other credentials.
+		if pinSaver != nil {
+			if err := pinSaver(rebasePin); err != nil {
+				e.appendLog("proxy selection: failed to persist rebased pin")
+			}
+		}
+		e.pinMu.Lock()
+		e.pinID = rebasePin
+		e.pinMu.Unlock()
+		pinID = rebasePin
+	}
+	warning := e.proxyWarningSnapshot()
+	if pinMissing {
+		if pinSaver != nil {
+			if err := pinSaver(""); err != nil {
+				e.appendLog("proxy selection: failed to persist cleared pin")
+			}
+		}
+		e.pinMu.Lock()
+		e.pinID = ""
+		e.pinMu.Unlock()
+		pinID = ""
+		pinTag = ""
+		warning = proxyPinMissingAutoWarning
+		e.mu.Lock()
+		e.proxyWarning = warning
+		e.mu.Unlock()
+		e.appendLog("proxy selection: " + proxyPinMissingAutoWarning)
+	}
 	e.cfgMu.Lock()
 	builder := firewallConfigBuilder{
-		registry: e.registry,
-		profiles: profiles,
-		logPath:  e.logPath,
-		logLevel: e.logLevel,
-		ports:    e.ports,
-		clashAPI: clashAPIConfig(e.clashAddr, e.clashSecret),
-		urltest:  e.urltest,
-		firewall: e.FirewallList(),
+		owner:      e,
+		registry:   e.registry,
+		profiles:   profiles,
+		logPath:    e.logPath,
+		logLevel:   e.logLevel,
+		ports:      e.ports,
+		clashAPI:   clashAPIConfig(e.clashAddr, e.clashSecret),
+		urltest:    e.urltest,
+		firewall:   e.FirewallList(),
+		pinTag:     pinTag,
+		forceGroup: warning != "",
 	}
 	save := e.save
 	e.cfgMu.Unlock()
@@ -552,9 +691,12 @@ func (e *Executor) applyEffective(ctx context.Context) error {
 	for _, p := range profiles {
 		links = append(links, p.Raw)
 	}
+	groupActive := len(profiles) > 1 || pinID != "" || warning != ""
 	e.mu.Lock()
 	e.mgr = mgr
 	e.links = links
+	e.gen++
+	e.groupActive = groupActive
 	e.mu.Unlock()
 	if save != nil {
 		_ = save(strings.Join(e.manualLinks(), "\n"))
@@ -661,23 +803,39 @@ func clashAPIConfig(addr, secret string) *singbox.ClashAPI {
 // intentionally duplicates runtime.ProfileConfigBuilder.applyLog's few lines
 // for the same reason: that method is unexported in another package.
 type firewallConfigBuilder struct {
-	registry *protocol.Registry
-	profiles []protocol.Profile
-	logPath  string
-	logLevel string
-	ports    singbox.Ports
-	clashAPI *singbox.ClashAPI
-	urltest  singbox.URLTestParams
-	firewall []firewall.Rule
+	owner      *Executor
+	registry   *protocol.Registry
+	profiles   []protocol.Profile
+	logPath    string
+	logLevel   string
+	ports      singbox.Ports
+	clashAPI   *singbox.ClashAPI
+	urltest    singbox.URLTestParams
+	firewall   []firewall.Rule
+	pinTag     string
+	forceGroup bool
 }
 
 func (b firewallConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
+	// Resolve the pin at build time, under proxyMu so a live PROXY-SELECT
+	// cannot commit a different node concurrently. This keeps a later
+	// VPN/proxy rebind (same Manager, fresh ProxyConfig call) on the user's
+	// latest durable selection and never reverts to an earlier pin.
+	if b.owner != nil {
+		b.owner.proxyMu.Lock()
+		defer b.owner.proxyMu.Unlock()
+		pinID := b.owner.proxyPinID()
+		b.pinTag, _, _ = resolvePinnedTag(b.registry, b.profiles, pinID)
+		b.forceGroup = b.owner.proxyWarningSnapshot() != ""
+	}
 	cfg, err := singbox.GenerateProxyConfigOpts(b.registry, b.profiles, singbox.ProxyOpts{
-		PhysIface: physIface,
-		Ports:     b.ports,
-		ClashAPI:  b.clashAPI,
-		URLTest:   b.urltest,
-		Firewall:  b.firewall,
+		PhysIface:  physIface,
+		Ports:      b.ports,
+		ClashAPI:   b.clashAPI,
+		URLTest:    b.urltest,
+		Firewall:   b.firewall,
+		PinTag:     b.pinTag,
+		ForceGroup: b.forceGroup,
 	})
 	if err != nil {
 		return nil, err
@@ -2220,11 +2378,18 @@ const (
 
 // ProxyGroup reports the multi-server failover group for the UI.
 type ProxyGroup struct {
-	Available bool          `json:"available"` // false in single-server mode
-	Auto      bool          `json:"auto"`      // selector currently on "auto"
-	Selected  string        `json:"selected"`  // the EFFECTIVE server tag, resolved through auto
+	Available bool          `json:"available"`         // false when there is no selector group
+	Auto      bool          `json:"auto"`              // selector currently on "auto"
+	Selected  string        `json:"selected"`          // the EFFECTIVE server tag, resolved through auto
+	Warning   string        `json:"warning,omitempty"` // visible notice (e.g. missing pin auto-switch), never credentials
 	Members   []ProxyMember `json:"members"`
 }
+
+// proxyPinMissingAutoWarning is the sanitized/loggable base notice emitted
+// when a pinned node disappears from a successfully updated profile set. The
+// executor switches to auto and persists the cleared pin; the notice remains
+// visible across PROXY-GROUP polls until the next explicit selection/ack.
+const proxyPinMissingAutoWarning = "Pinned server is no longer available; switched to automatic selection"
 
 // MarshalJSON always emits members as an array: the early single-server
 // returns leave Members nil, and the GUI decodes `null` as a type error
@@ -2257,7 +2422,16 @@ func proxyTagIndex(tag string) (int, bool) {
 	if !strings.HasPrefix(tag, prefix) {
 		return 0, false
 	}
-	n, err := strconv.Atoi(tag[len(prefix):])
+	suffix := tag[len(prefix):]
+	if suffix == "" || (len(suffix) > 1 && suffix[0] == '0') {
+		return 0, false
+	}
+	for _, r := range suffix {
+		if r < '0' || r > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(suffix)
 	if err != nil || n < 0 {
 		return 0, false
 	}
@@ -2287,23 +2461,119 @@ func (e *Executor) memberLabel(links []string, index int) string {
 // name and last-probed latency. Returns Available=false (no error) in
 // single-server mode, where selection is meaningless, and also if the
 // running instance hasn't (yet) reported a group — e.g. mid-reload.
+func (e *Executor) localProxyMembers(links []string) []ProxyMember {
+	members := make([]ProxyMember, 0, len(links))
+	for i, raw := range links {
+		name := ""
+		if p, err := e.registry.Parse(raw); err == nil {
+			name = p.Label
+		}
+		if name == "" {
+			name = proxyServerTag(i)
+		}
+		members = append(members, ProxyMember{
+			Tag:   proxyServerTag(i),
+			Index: i,
+			Name:  name,
+		})
+	}
+	return members
+}
+
+// warningWithReplacement keeps the durable warning text and appends the
+// effective replacement's display name/tag when the UI can show one. Only
+// profile display data already exposed by PROXY-GROUP is used (never raw
+// links or credentials).
+func warningWithReplacement(warning string, members []ProxyMember, selected string) string {
+	if warning == "" {
+		return ""
+	}
+	if selected == "" {
+		return warning
+	}
+	for _, m := range members {
+		if m.Tag != selected {
+			continue
+		}
+		if m.Name != "" && m.Name != m.Tag {
+			return warning + "; active server: " + m.Name + " (" + m.Tag + ")"
+		}
+		return warning + "; active server: " + m.Tag
+	}
+	return warning
+}
+
+// offlineWarningGroup reports the auto-switch warning even when the Clash
+// API is disabled/unreachable (including when only one server remains): the
+// actual state is auto with no fake pin, and every currently loaded server is
+// still listed by tag/name so the UI can display the replacement.
+func (e *Executor) offlineWarningGroup(links []string, warning string) ProxyGroup {
+	members := e.localProxyMembers(links)
+	selected := ""
+	if len(members) == 1 {
+		selected = members[0].Tag
+	}
+	return ProxyGroup{
+		Available: true,
+		Auto:      true,
+		Selected:  selected,
+		Warning:   warningWithReplacement(warning, members, selected),
+		Members:   members,
+	}
+}
+
+// ProxyGroup reports the failover group for the UI: whether one exists at
+// all, whether it's on automatic selection, the effective server (resolved
+// through "auto" when applicable), any pending selection-change warning, and
+// each member with its resolved display name and last-probed latency. Returns
+// Available=false (no error) in single-server mode without a pending warning,
+// and also if the running instance hasn't (yet) reported a group — e.g. mid-
+// reload.
 func (e *Executor) ProxyGroup(ctx context.Context) (ProxyGroup, error) {
-	links := e.CurrentLinks()
-	if len(links) < 2 {
+	e.mu.Lock()
+	links := append([]string(nil), e.links...)
+	groupActive := e.groupActive
+	warning := e.proxyWarning
+	gen := e.gen
+	e.mu.Unlock()
+	if len(links) == 0 {
+		return ProxyGroup{Available: false, Warning: warning}, nil
+	}
+	if len(links) < 2 && !groupActive && warning == "" {
 		return ProxyGroup{Available: false}, nil
 	}
 	e.cfgMu.Lock()
 	addr, secret := e.clashAddr, e.clashSecret
 	e.cfgMu.Unlock()
 	if addr == "" {
+		if warning != "" {
+			return e.offlineWarningGroup(links, warning), nil
+		}
 		return ProxyGroup{}, fmt.Errorf("the Clash API is disabled; enable it in settings to select a proxy")
 	}
 	proxies, err := clashapi.NewClient(addr, secret).Proxies(ctx)
 	if err != nil {
+		if warning != "" {
+			return e.offlineWarningGroup(links, warning), nil
+		}
 		return ProxyGroup{}, fmt.Errorf("clash api: %w", err)
+	}
+	// Reject a response that raced a reload rather than labelling the new
+	// profile list with the old live group's member indices.
+	e.mu.Lock()
+	stale := e.gen != gen
+	e.mu.Unlock()
+	if stale {
+		if warning != "" {
+			return e.offlineWarningGroup(links, warning), nil
+		}
+		return ProxyGroup{}, fmt.Errorf("proxy configuration changed during reload; retry")
 	}
 	group, ok := proxies[proxyGroupTag]
 	if !ok || len(group.All) == 0 {
+		if warning != "" {
+			return e.offlineWarningGroup(links, warning), nil
+		}
 		return ProxyGroup{Available: false}, nil
 	}
 
@@ -2324,7 +2594,11 @@ func (e *Executor) ProxyGroup(ctx context.Context) (ProxyGroup, error) {
 		if tag == autoGroupTag {
 			continue
 		}
-		idx, _ := proxyTagIndex(tag)
+		idx, valid := proxyTagIndex(tag)
+		if !valid {
+			// Never map an unrecognised live tag through index 0.
+			continue
+		}
 		name := e.memberLabel(links, idx)
 		if name == "" {
 			name = tag
@@ -2337,29 +2611,68 @@ func (e *Executor) ProxyGroup(ctx context.Context) (ProxyGroup, error) {
 			Error: proxies[tag].LastError(),
 		})
 	}
-	return ProxyGroup{Available: true, Auto: auto, Selected: selected, Members: members}, nil
+	return ProxyGroup{
+		Available: true,
+		Auto:      auto,
+		Selected:  selected,
+		Warning:   warningWithReplacement(warning, members, selected),
+		Members:   members,
+	}, nil
 }
 
 // SelectProxy pins traffic to one member of the failover group, or restores
-// automatic selection when tag is "auto". It rejects a tag that is not
-// currently a member (listing the valid ones) and single-server mode, where
-// there is no group to select within.
+// automatic selection when tag is "auto". It validates against the exact
+// profile snapshot the live config was built from (holding proxyMu across the
+// check, PUT and persistence so parallel reloads cannot shift proxy-N under a
+// stale index) and persists the selected real node's opaque identity for a
+// later restart/reorder. It also acknowledges/clears a pending missing-pin
+// auto-switch warning on success.
 func (e *Executor) SelectProxy(ctx context.Context, tag string) error {
-	links := e.CurrentLinks()
-	if len(links) < 2 {
+	e.proxyMu.Lock()
+	defer e.proxyMu.Unlock()
+
+	e.mu.Lock()
+	links := append([]string(nil), e.links...)
+	groupActive := e.groupActive
+	e.mu.Unlock()
+	pinID, saver := e.proxyPinState()
+	if len(links) == 0 {
+		return fmt.Errorf("proxy selection needs at least one server loaded")
+	}
+	if len(links) < 2 && pinID == "" && !groupActive {
 		return fmt.Errorf("proxy selection needs more than one server loaded")
+	}
+	profiles := make([]protocol.Profile, 0, len(links))
+	for _, raw := range links {
+		p, err := e.registry.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("resolve loaded proxy profile: %w", err)
+		}
+		profiles = append(profiles, p)
 	}
 	tag = strings.TrimSpace(tag)
 	valid := make([]string, 0, len(links)+1)
 	valid = append(valid, autoGroupTag)
-	member := tag == autoGroupTag
 	for i := range links {
-		t := proxyServerTag(i)
-		valid = append(valid, t)
-		member = member || tag == t
+		valid = append(valid, proxyServerTag(i))
 	}
-	if !member {
-		return fmt.Errorf("unknown proxy %q; valid members: %s", tag, strings.Join(valid, ", "))
+	targetIdentity := ""
+	if tag != autoGroupTag {
+		member := false
+		for i := range profiles {
+			if tag != proxyServerTag(i) {
+				continue
+			}
+			member = true
+			targetIdentity = e.registry.SelectionIdentityToken(profiles[i], profiles)
+			if targetIdentity == "" {
+				return fmt.Errorf("cannot derive server identity for proxy %q", tag)
+			}
+			break
+		}
+		if !member {
+			return fmt.Errorf("unknown proxy %q; valid members: %s", tag, strings.Join(valid, ", "))
+		}
 	}
 	e.cfgMu.Lock()
 	addr, secret := e.clashAddr, e.clashSecret
@@ -2367,9 +2680,28 @@ func (e *Executor) SelectProxy(ctx context.Context, tag string) error {
 	if addr == "" {
 		return fmt.Errorf("the Clash API is disabled; enable it in settings to select a proxy")
 	}
-	if err := clashapi.NewClient(addr, secret).SelectOutbound(ctx, proxyGroupTag, tag); err != nil {
+
+	client := clashapi.NewClient(addr, secret)
+	changed := targetIdentity != pinID
+	// Persist the desired identity before mutating the live selector so a
+	// save failure leaves both memory and running traffic untouched.
+	if changed && saver != nil {
+		if err := saver(targetIdentity); err != nil {
+			return fmt.Errorf("persist proxy selection: %w", err)
+		}
+	}
+	if err := client.SelectOutbound(ctx, proxyGroupTag, tag); err != nil {
+		// The live switch did not happen; roll the pin file back too (best
+		// effort) so a restart cannot adopt a selection the user was told
+		// failed.
+		if changed && saver != nil {
+			if rollbackErr := saver(pinID); rollbackErr != nil {
+				return fmt.Errorf("clash api: %w (proxy pin rollback failed: %v)", err, rollbackErr)
+			}
+		}
 		return fmt.Errorf("clash api: %w", err)
 	}
+	e.setActivePin(targetIdentity)
 	return nil
 }
 
