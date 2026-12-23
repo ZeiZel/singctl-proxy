@@ -17,10 +17,10 @@ distribution, **app sandbox off** (like clash-verge-rev).
 make build-macos                 # universal CLI slices (arm64 + amd64, CGO=1, release tags)
 lipo -create bin/singctl-darwin-arm64 bin/singctl-darwin-amd64 -output bin/singctl-universal
 make app-macos                   # universal Singctl.app + embedded ProxyExtension, signed at build time
-make pkg-macos PKG_VERSION=1.17.0 CLI_BIN=bin/singctl-universal
+make pkg-macos PKG_VERSION=1.17.1 CLI_BIN=bin/singctl-universal
 ```
 
-`make release-macos RELEASE_VERSION=1.17.0` wraps the whole flow: it builds
+`make release-macos RELEASE_VERSION=1.17.1` wraps the whole flow: it builds
 both CGO slices via `make build-macos`, `lipo`s them into the universal
 `bin/singctl-universal` **before** signing/packaging, passes that path
 explicitly as `CLI_BIN` to `make pkg-macos`, builds the universal
@@ -43,8 +43,8 @@ notarization. Signing is controlled by these vars:
 | `NOTARY_PROFILE` | optional `notarytool` keychain profile; omit for the local signed release |
 | `AC_APPLE_ID` / `AC_PASSWORD` / `AC_TEAM_ID` | optional notarization credentials; use only when notarization is explicitly required |
 
-The artifacts are `dist/singctl-1.17.0.pkg` and
-`dist/singctl-1.17.0.dmg`. The release script checks that the CLI, app,
+The artifacts are `dist/singctl-1.17.1.pkg` and
+`dist/singctl-1.17.1.dmg`. The release script checks that the CLI, app,
 embedded system extension, package contents, build tags, and installer outputs
 all carry the requested version before it returns success. It verifies both
 universal CLI slices (`lipo -thin` + `go version -m` for `arm64` and `x86_64`)
