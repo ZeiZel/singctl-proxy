@@ -71,24 +71,40 @@ func installerLogTime(path string) time.Time {
 // error only when the mode could not be enabled.
 type RestoreModeFunc func(ctx context.Context, mode string) error
 
-// RestorePreUpgradeMode restores the mode that was active when the running
-// version was installed, then clears the one-shot marker. The user's persisted
-// autostart setting is never read or written here: the upgraded daemon comes up
-// with autostart "off" (the LaunchDaemon passes no --vpn/--proxy), yet the mode
-// the person was actually using is brought back. It is a no-op when no upgrade
-// recorded a mode, and it never panics — a failure to restore leaves the daemon
-// up in "off" and is reported through Status().
+// RestorePreUpgradeMode restores the mode that was active when this running
+// version was installed, then clears the one-shot marker (persisted either
+// way, so a stale marker is never replayed). It only acts when a confirmed
+// upgrade actually landed (the running version is at least the confirmed one).
+// The user's persisted autostart setting is never read or written here: the
+// upgraded daemon comes up with autostart "off" (the LaunchDaemon passes no
+// --vpn/--proxy), yet the mode the person was actually using is brought back.
+// It never panics — a failure to restore leaves the daemon up in "off" and is
+// reported through Status().
 func (m *Manager) RestorePreUpgradeMode(ctx context.Context, restore RestoreModeFunc) {
 	if m == nil || restore == nil || !m.supported {
 		return
 	}
 	m.mu.Lock()
 	mode := normalizeActiveMode(m.state.ActiveMode)
-	m.state.ActiveMode = ""
+	confirmed := m.state.ConfirmedVersion
 	if mode == "" {
+		m.state.ActiveMode = ""
+		m.persistLocked()
 		m.mu.Unlock()
 		return
 	}
+	// Only restore if this process is really running the confirmed (or a newer)
+	// build. A failed or still-pending hand-off, and the old daemon that has not
+	// yet been replaced, must keep the marker so the upgraded daemon can act on
+	// it — it must not silently switch modes here.
+	if confirmed != "" {
+		if cmp, err := CompareVersions(m.opts.CurrentVersion, confirmed); err != nil || cmp < 0 {
+			m.mu.Unlock()
+			return
+		}
+	}
+	// Consume the marker now: this is the single restart allowed to act on it.
+	m.state.ActiveMode = ""
 	m.mu.Unlock()
 
 	err := restore(ctx, mode)

@@ -1069,3 +1069,52 @@ func TestConcurrentChecksAreSerializedAndOfflineDoesNotClearOffer(t *testing.T) 
 		t.Fatalf("concurrent checks issued %d HTTP requests, want 1", got)
 	}
 }
+
+// TestVerifyRealReleasePkg is opt-in and never installs anything: it only
+// verifies a real, already-built release pkg through the production
+// VerifyPackage path (real pkgutil, real Developer ID chain). It is skipped
+// unless both env vars are set, so a normal `go test` stays hermetic.
+//
+//	SINGCTL_UPDATER_PKG_PATH=/path/to/singctl-1.17.4.pkg \
+//	SINGCTL_UPDATER_PKG_VERSION=1.17.4 \
+//	go test ./internal/updater -run TestVerifyRealReleasePkg -v
+func TestVerifyRealReleasePkg(t *testing.T) {
+	pkgPath := strings.TrimSpace(os.Getenv("SINGCTL_UPDATER_PKG_PATH"))
+	version := normalizeVersionString(os.Getenv("SINGCTL_UPDATER_PKG_VERSION"))
+	if pkgPath == "" || version == "" {
+		t.Skip("set SINGCTL_UPDATER_PKG_PATH and SINGCTL_UPDATER_PKG_VERSION to verify a real signed pkg")
+	}
+	if !strings.HasSuffix(pkgPath, ".pkg") {
+		t.Fatalf("SINGCTL_UPDATER_PKG_PATH must end in .pkg: %s", pkgPath)
+	}
+	// Verification reads the file only; it never executes installer scripts and
+	// never calls the installer. Confirm the path is a regular, non-symlink file
+	// first so a misconfigured env var cannot point at a directory or link.
+	info, err := os.Lstat(pkgPath)
+	if err != nil {
+		t.Fatalf("inspect pkg: %v", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("pkg is not a regular file: %s", pkgPath)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res, err := VerifyPackage(ctx, pkgPath, version, ExpectedTeamID, ExpectedPkgID, ExecRunner{})
+	if err != nil {
+		t.Fatalf("VerifyPackage rejected a real signed pkg: %v", err)
+	}
+	if res.TeamID != ExpectedTeamID {
+		t.Fatalf("team ID = %q, want %q", res.TeamID, ExpectedTeamID)
+	}
+	if res.Identifier != ExpectedPkgID {
+		t.Fatalf("pkg identifier = %q, want %q", res.Identifier, ExpectedPkgID)
+	}
+	if normalizeVersionString(res.Version) != version {
+		t.Fatalf("pkg version = %q, want %q", res.Version, version)
+	}
+	if !strings.Contains(res.Signer, TrustedPackageSignerPrefix) || !strings.Contains(res.Signer, ExpectedTeamID) {
+		t.Fatalf("signer = %q, want a %q certificate for team %s", res.Signer, TrustedPackageSignerPrefix, ExpectedTeamID)
+	}
+	t.Logf("verified real release pkg: signer=%q identifier=%s version=%s", res.Signer, res.Identifier, res.Version)
+}

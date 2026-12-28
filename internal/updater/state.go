@@ -69,6 +69,12 @@ type persistedState struct {
 	// failure for UpgradeFailedVersion (as observed by this daemon).
 	UpgradeFailed        bool   `json:"upgrade_failed,omitempty"`
 	UpgradeFailedVersion string `json:"upgrade_failed_version,omitempty"`
+	// AutoSuppressedVersion records a release for which the unattended loop
+	// stopped retrying after a user cancellation or a repeated download error.
+	// Manual "Install" stays available; a fresh Check by the user clears it.
+	AutoSuppressedVersion string    `json:"auto_suppressed_version,omitempty"`
+	AutoRetryNotBefore    time.Time `json:"auto_retry_not_before,omitempty"`
+	AutoErrorCount        int       `json:"auto_error_count,omitempty"`
 }
 
 type installRuntime struct {

@@ -247,10 +247,11 @@ func (m *Manager) reconcileUpgrade() {
 		// The upgrade succeeded. Keep ConfirmedVersion so Status still exposes the
 		// confirmed release metadata (the GUI persists it once for the "What's
 		// new" note); drop the now-current offer and clear the pending marker.
+		// ActiveMode is deliberately kept: runHeadless consumes it once to restore
+		// the pre-upgrade running mode (when autostart is off) and then clears it.
 		m.state.Offer = nil
 		m.state.UpgradePending = false
 		m.state.InstallConfirmations = 0
-		m.state.ActiveMode = ""
 		m.state.UpgradeFailed = false
 		m.state.UpgradeFailedVersion = ""
 		m.mu.Unlock()
@@ -480,6 +481,11 @@ func (m *Manager) Check(ctx context.Context, manual bool) (Status, error) {
 	defer m.checkMu.Unlock()
 
 	now := m.opts.Now()
+	if manual {
+		// A user-initiated check is an explicit signal to retry the release
+		// again, so lift any unattended-retry suppression for it.
+		m.clearAutoSuppression()
+	}
 	m.mu.Lock()
 	if m.checking {
 		m.mu.Unlock()
@@ -811,13 +817,6 @@ func (m *Manager) StartInstall(ctx context.Context, req InstallRequest) (Status,
 		}
 	}
 	installCtx, cancel := context.WithTimeout(context.Background(), defaultDownloadTimeout)
-	// Remember the running mode (from the daemon, never a caller-supplied
-	// value) so the upgraded daemon can restore it even when autostart is off.
-	if m.opts.ActiveMode != nil {
-		if mode := normalizeActiveMode(m.opts.ActiveMode()); mode != "" {
-			m.state.ActiveMode = mode
-		}
-	}
 	m.inst = installRuntime{
 		installing: true,
 		stage:      "validating",
@@ -832,9 +831,10 @@ func (m *Manager) StartInstall(ctx context.Context, req InstallRequest) (Status,
 		canCancel:  true,
 	}
 	offerCopy := *offer
+	auto := req.Auto
 	st := m.statusLocked()
 	m.mu.Unlock()
-	go m.runInstall(installCtx, offerCopy)
+	go m.runInstall(installCtx, offerCopy, auto)
 	_ = ctx
 	return st, nil
 }
@@ -882,7 +882,7 @@ func (m *Manager) failInstall(msg string, removePath string) {
 	_ = st
 }
 
-func (m *Manager) runInstall(ctx context.Context, expected Offer) {
+func (m *Manager) runInstall(ctx context.Context, expected Offer, auto bool) {
 	tempPath := ""
 	defer func() {
 		if tempPath != "" {
@@ -987,10 +987,18 @@ func (m *Manager) runInstall(ctx context.Context, expected Offer) {
 	if derr != nil {
 		if errors.Is(derr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 			m.cancelInstall(tempPath)
+			if auto {
+				// A user cancellation must not trigger an unattended re-download
+				// every tick; manual retry remains available.
+				m.suppressAutoRetry(fresh.Version, 0)
+			}
 			tempPath = ""
 			return
 		}
 		m.failInstall("Download failed: "+derr.Error(), tempPath)
+		if auto {
+			m.noteAutoDownloadError(fresh.Version)
+		}
 		tempPath = ""
 		return
 	}
@@ -1098,6 +1106,32 @@ func (m *Manager) runInstall(ctx context.Context, expected Offer) {
 	// preinstall script boots this process out, so this is the last chance to
 	// record that the release was confirmed (and the mode that must come back).
 	m.mu.Lock()
+	// Final hand-off gate. For an unattended install the auto policy/window may
+	// have changed during the (minutes-long) download, or the user may have
+	// cancelled. Re-check both under the lock and abandon the hand-off before
+	// any confirmation is recorded, so a policy change cannot be overridden by a
+	// download that was already in flight.
+	if auto && !ShouldAutoInstall(m.opts.Now(), m.state.Auto) {
+		m.mu.Unlock()
+		m.cancelInstall(finalPath)
+		return
+	}
+	if !m.inst.canCancel || ctx.Err() != nil {
+		// Cancelled by the user during download/verify/staging.
+		m.mu.Unlock()
+		m.cancelInstall(finalPath)
+		if auto {
+			m.suppressAutoRetry(fresh.Version, 0)
+		}
+		return
+	}
+	// Capture the running mode at hand-off time (from the daemon, never a
+	// caller-supplied value) so the upgraded daemon restores it. Assign even an
+	// empty value: if the user turned the mode OFF mid-download, the upgrade
+	// must NOT come back in a stale mode.
+	if m.opts.ActiveMode != nil {
+		m.state.ActiveMode = normalizeActiveMode(m.opts.ActiveMode())
+	}
 	m.state.ConfirmedVersion = fresh.Version
 	m.state.ConfirmedName = fresh.ReleaseName
 	m.state.ConfirmedNotes = fresh.ReleaseNotes
@@ -1107,15 +1141,16 @@ func (m *Manager) runInstall(ctx context.Context, expected Offer) {
 	m.state.UpgradeFailed = false
 	m.state.UpgradeFailedVersion = ""
 	m.state.LastError = ""
+	// Past this point installation is irreversible: lock out cancellation
+	// atomically with the confirmation so a racing CancelInstall cannot slip
+	// through between the check above and the installer spawn.
+	m.inst.canCancel = false
+	m.inst.stage = "installing"
+	m.inst.stageMsg = "Installing update. Singctl will restart automatically."
+	m.inst.progress = 1
+	m.inst.startedAt = m.opts.Now()
 	m.persistLocked()
 	m.mu.Unlock()
-	m.setInstallState(func(inst *installRuntime) {
-		inst.stage = "installing"
-		inst.stageMsg = "Installing update. Singctl will restart automatically."
-		inst.progress = 1
-		inst.canCancel = false
-		inst.startedAt = m.opts.Now()
-	})
 	if err := m.opts.Install(finalPath, logPath); err != nil {
 		m.failInstall("Could not start system installer: "+err.Error(), finalPath)
 		return
@@ -1145,6 +1180,54 @@ func (m *Manager) cancelInstall(removePath string) {
 	m.inst.notesName = ""
 	m.inst.notesNotes = ""
 	m.inst.notesURL = ""
+	m.mu.Unlock()
+}
+
+// suppressAutoRetry stops the unattended loop from re-attempting a release after
+// a user cancellation (cooldown<=0 means permanently until a new Check) or
+// records a bounded backoff after repeated download errors. Manual "Install"
+// remains available, and a fresh release Check clears the suppression.
+func (m *Manager) suppressAutoRetry(version string, cooldown time.Duration) {
+	m.mu.Lock()
+	m.state.AutoSuppressedVersion = version
+	if cooldown > 0 {
+		m.state.AutoRetryNotBefore = m.opts.Now().Add(cooldown)
+	} else {
+		m.state.AutoRetryNotBefore = time.Time{}
+	}
+	m.persistLocked()
+	m.mu.Unlock()
+}
+
+// noteAutoDownloadError records an unattended download failure and applies an
+// exponential backoff so a persistently failing download cannot spin every
+// auto tick. After a few consecutive errors the release is suppressed
+// entirely until the user checks again or installs manually.
+func (m *Manager) noteAutoDownloadError(version string) {
+	m.mu.Lock()
+	if m.state.AutoSuppressedVersion != version {
+		m.state.AutoSuppressedVersion = version
+		m.state.AutoErrorCount = 0
+	}
+	m.state.AutoErrorCount++
+	count := m.state.AutoErrorCount
+	backoff := time.Duration(count) * 15 * time.Minute
+	if count >= 4 {
+		m.state.AutoRetryNotBefore = time.Time{}
+	} else {
+		m.state.AutoRetryNotBefore = m.opts.Now().Add(backoff)
+	}
+	m.persistLocked()
+	m.mu.Unlock()
+}
+
+// clearAutoSuppression resets the unattended-retry suppression when the user
+// explicitly checks for updates again.
+func (m *Manager) clearAutoSuppression() {
+	m.mu.Lock()
+	m.state.AutoSuppressedVersion = ""
+	m.state.AutoRetryNotBefore = time.Time{}
+	m.state.AutoErrorCount = 0
 	m.mu.Unlock()
 }
 
@@ -1259,6 +1342,12 @@ func (m *Manager) AutoTick(ctx context.Context) {
 	next := m.state.NextCheckAt
 	checking := m.checking
 	installing := m.inst.active()
+	upgradeFailed := m.state.UpgradeFailed
+	failedVersion := m.state.UpgradeFailedVersion
+	confirmations := m.state.InstallConfirmations
+	confirmedVersion := m.state.ConfirmedVersion
+	suppressedVersion := m.state.AutoSuppressedVersion
+	retryNotBefore := m.state.AutoRetryNotBefore
 	m.mu.Unlock()
 	now := m.opts.Now()
 	if !checking && (next.IsZero() || !now.Before(next)) {
@@ -1270,6 +1359,12 @@ func (m *Manager) AutoTick(ctx context.Context) {
 		next = m.state.NextCheckAt
 		installing = m.inst.active()
 		checking = m.checking
+		upgradeFailed = m.state.UpgradeFailed
+		failedVersion = m.state.UpgradeFailedVersion
+		confirmations = m.state.InstallConfirmations
+		confirmedVersion = m.state.ConfirmedVersion
+		suppressedVersion = m.state.AutoSuppressedVersion
+		retryNotBefore = m.state.AutoRetryNotBefore
 		m.mu.Unlock()
 	}
 	if !auto.Enabled || installing || checking || offer == nil {
@@ -1280,12 +1375,24 @@ func (m *Manager) AutoTick(ctx context.Context) {
 	}
 	// A failed upgrade is never retried automatically: the user has to confirm
 	// again, and maxInstallConfirmations bounds the total attempts.
-	if m.state.UpgradeFailed && m.state.UpgradeFailedVersion == offer.Version {
+	if upgradeFailed && failedVersion == offer.Version {
 		return
 	}
-	if m.state.InstallConfirmations >= maxInstallConfirmations && m.state.ConfirmedVersion == offer.Version {
+	// Once this release has been handed to the installer at least once, only a
+	// user confirmation may retry it — the unattended loop never re-hands off a
+	// release that already failed or did not complete, so ticks cannot spin.
+	if confirmedVersion == offer.Version || confirmations >= maxInstallConfirmations {
 		return
 	}
+	// A user cancellation or repeated download error suppresses this release
+	// until the user checks again; while a backoff window is active, wait.
+	if suppressedVersion == offer.Version {
+		if retryNotBefore.IsZero() || !now.Before(retryNotBefore) {
+			return
+		}
+	}
+	// Recheck the auto policy/window right before the hand-off: the settings may
+	// have changed since the snapshot (or since Check returned).
 	if !ShouldAutoInstall(now, auto) {
 		return
 	}
@@ -1293,8 +1400,7 @@ func (m *Manager) AutoTick(ctx context.Context) {
 	if err != nil || cmp <= 0 {
 		return
 	}
-	_, err = m.StartInstall(ctx, InstallRequest{Version: offer.Version, Token: offer.Token, Auto: true})
-	if err != nil {
+	if _, err := m.StartInstall(ctx, InstallRequest{Version: offer.Version, Token: offer.Token, Auto: true}); err != nil {
 		m.logf("updater: automatic install not started: %v", err)
 	}
 }

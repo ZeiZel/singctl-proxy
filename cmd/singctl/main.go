@@ -42,6 +42,7 @@ import (
 	"singctl/internal/netstate"
 	"singctl/internal/notify"
 	"singctl/internal/platform"
+	"singctl/internal/policy"
 	"singctl/internal/proclist"
 	"singctl/internal/procproxy"
 	"singctl/internal/profile"
@@ -1415,6 +1416,24 @@ func requestedMode(c *cli) (mode string, explicit bool) {
 	}
 }
 
+// activeModeLabel reports the mode the executor is actually running right now,
+// as "vpn", "proxy" or "" (off/suspended/stopping). The updater reads it at
+// install-confirmation time so a confirmed upgrade can restore exactly that
+// mode after the LaunchDaemon replaces this process.
+func activeModeLabel(executor *app.Executor) string {
+	if executor == nil {
+		return ""
+	}
+	switch executor.Mode() {
+	case policy.ModeVPN:
+		return "vpn"
+	case policy.ModeProxy:
+		return "proxy"
+	default:
+		return ""
+	}
+}
+
 // reportModeResult prints the daemon's usual startup line on success; on
 // failure it reports the error and explicitly says the daemon is staying up
 // in "off" — it must NEVER be fatal (F2 item 3): that combination, together
@@ -1464,6 +1483,14 @@ func runHeadless(ctx context.Context, executor *app.Executor, notes <-chan any, 
 		fmt.Println("singctl: no key or subscription configured yet — waiting (add one via the GUI, --attach, or KEYS-ADD)")
 	}
 
+	// modeRestore applies a pre-upgrade mode through the executor's real enable
+	// path. Injected so RestorePreUpgradeMode reuses the exact startup code path.
+	modeRestore := func(ctx context.Context, m string) error {
+		if m == "vpn" {
+			return executor.EnableVPN(ctx)
+		}
+		return executor.EnableProxy(ctx)
+	}
 	if mode, explicit := requestedMode(c); explicit {
 		enable := executor.EnableProxy
 		label := "PROXY"
@@ -1471,14 +1498,38 @@ func runHeadless(ctx context.Context, executor *app.Executor, notes <-chan any, 
 			enable, label = executor.EnableVPN, "VPN"
 		}
 		reportModeResult(label, c.proxy.port, enable(ctx))
+		// An explicit flag wins; still consume the pre-upgrade marker (no-op).
+		if updateMgr != nil {
+			updateMgr.RestorePreUpgradeMode(ctx, func(context.Context, string) error { return nil })
+		}
 	} else if am := executor.AutostartMode(); am != "off" {
 		// The common case since F2 item 1: the LaunchDaemon starts with no
 		// mode at all, and this is what brings it up — best-effort, see
 		// Executor.ApplyAutostart's doc comment for why a failure here can
 		// never be allowed to exit the process.
 		reportModeResult(strings.ToUpper(am), c.proxy.port, executor.ApplyAutostart(ctx))
+		// Autostart already set the mode; consume the marker so it is one-shot.
+		if updateMgr != nil {
+			updateMgr.RestorePreUpgradeMode(ctx, func(context.Context, string) error { return nil })
+		}
 	} else {
-		fmt.Println("singctl: starting in off mode (autostart is off) — enable proxy/vpn via the GUI, --attach, or MODE")
+		// Autostart is off — but if this process just came up from an update, the
+		// mode that was active before the upgrade is restored once, through the
+		// executor's own enable path. This never touches the user's autostart
+		// setting; it only re-applies what was running when the update confirmed.
+		restored := false
+		if updateMgr != nil {
+			updateMgr.RestorePreUpgradeMode(ctx, modeRestore)
+			if st := updateMgr.Status(); st.RestoredMode != "" {
+				restored = true
+				reportModeResult(strings.ToUpper(st.RestoredMode), c.proxy.port, nil)
+			} else if st.RestoredNote != "" {
+				fmt.Fprintf(os.Stderr, "warning: %s\n", st.RestoredNote)
+			}
+		}
+		if !restored {
+			fmt.Println("singctl: starting in off mode (autostart is off) — enable proxy/vpn via the GUI, --attach, or MODE")
+		}
 	}
 	executor.StartSubscriptionRefresher(ctx)
 	executor.StartRoutingRefresher(ctx)

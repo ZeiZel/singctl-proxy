@@ -28,7 +28,7 @@ func TestRunHeadless_NoKeyKeepsRunning(t *testing.T) {
 	executor := app.NewExecutor(core.NewFakeFactory().Factory(), all.Registry(), stubProber{}, stubRoutes{}, notes)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- runHeadless(ctx, executor, notes, "", &cli{}) }()
+	go func() { done <- runHeadless(ctx, executor, notes, "", &cli{}, nil) }()
 
 	select {
 	case err := <-done:
