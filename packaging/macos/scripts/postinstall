@@ -58,15 +58,18 @@ chown root:wheel "$PLIST"
 
 # (Re)load it. KeepAlive=true keeps the daemon available after installation.
 launchctl bootout system "$PLIST" 2>/dev/null || true
+# Clear an unloaded `launchctl disable` (-w) state before bootstrapping.
+launchctl enable "system/${LABEL}" 2>/dev/null || true
 launchctl bootstrap system "$PLIST" 2>/dev/null || launchctl load -w "$PLIST" 2>/dev/null || true
 
 # Verify readiness instead of treating a socket file or launchctl job as proof.
 # STATUS must match the PID and start timestamp in instance.json. If the
 # selected mode exposes a PAC URL, fetch it too; `off` deliberately skips PAC.
+# Wait up to 25s to cover launchd's ThrottleInterval and recovery after updates.
 SOCK_PATH="${REAL_HOME}/.config/singctl/control.sock"
 INSTANCE_PATH="${REAL_HOME}/.config/singctl/instance.json"
 DAEMON_UP=0
-for _ in 1 2 3 4 5 6; do
+for _ in {1..25}; do
 	PAC_URL=""
 	if [ -S "$SOCK_PATH" ]; then
 		PAC_URL="$(python3 "$SCRIPT_DIR/check-readiness.py" "$SOCK_PATH" "$INSTANCE_PATH" 2>/dev/null || true)"
@@ -80,7 +83,7 @@ done
 if [ "$DAEMON_UP" = "1" ]; then
 	echo "==> ${LABEL} is up"
 else
-		echo "==> WARNING: ${LABEL} readiness was not confirmed (STATUS identity/PAC probe failed); the app installed, but start the daemon from the GUI or run 'sudo launchctl kickstart -k system/${LABEL}'"
+		echo "==> WARNING: ${LABEL} readiness was not confirmed (STATUS identity/PAC probe failed); the app installed, but start the daemon from the GUI or run 'sudo launchctl enable system/${LABEL}' followed by 'sudo launchctl bootstrap system ${PLIST}' (or non-destructive 'sudo launchctl kickstart system/${LABEL}' if already loaded)"
 fi
 
 # Launch the GUI once in the console user's session so macOS surfaces the

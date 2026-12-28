@@ -566,6 +566,11 @@ private struct SidebarView: View {
                 .frame(width: 1)
                 .accessibilityHidden(true)
         }
+        #if !APPSTORE
+        .onChange(of: store.daemonRunning) { _, running in
+            if running { startDaemonMessage = nil }
+        }
+        #endif
     }
 
     private var brandHeader: some View {
@@ -671,11 +676,17 @@ private struct SidebarView: View {
             defer { isStartingDaemon = false }
             do {
                 try await DaemonLauncher.start()
+                startDaemonMessage = nil
                 store.refreshAfterMutation()
             } catch DaemonLauncherError.cancelled {
                 // User dismissed the password prompt — say nothing.
             } catch {
-                startDaemonMessage = error.localizedDescription
+                if store.daemonRunning {
+                    startDaemonMessage = nil
+                    store.refreshAfterMutation()
+                } else {
+                    startDaemonMessage = error.localizedDescription
+                }
             }
         }
     }
@@ -828,6 +839,11 @@ struct MenuBarContentView: View {
         .padding(Spacing.md)
         .frame(width: 240)
         .background(Color.sCanvas)
+        #if !APPSTORE
+        .onChange(of: store.daemonRunning) { _, running in
+            if running { startDaemonMessage = nil }
+        }
+        #endif
     }
 
     private func applyMode(_ mode: String) {
@@ -893,15 +909,21 @@ struct MenuBarContentView: View {
             defer { isStartingDaemon = false }
             do {
                 try await DaemonLauncher.start()
+                startDaemonMessage = nil
                 store.refreshAfterMutation()
             } catch DaemonLauncherError.cancelled {
                 os_log("tray popover: start-daemon prompt cancelled", log: log, type: .info)
             } catch {
-                os_log(
-                    "tray popover: start-daemon failed: %{public}@",
-                    log: log, type: .error, error.localizedDescription
-                )
-                startDaemonMessage = error.localizedDescription
+                if store.daemonRunning {
+                    startDaemonMessage = nil
+                    store.refreshAfterMutation()
+                } else {
+                    os_log(
+                        "tray popover: start-daemon failed: %{public}@",
+                        log: log, type: .error, error.localizedDescription
+                    )
+                    startDaemonMessage = error.localizedDescription
+                }
             }
         }
     }

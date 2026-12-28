@@ -69,7 +69,7 @@ macOS-only:
 Полный релиз собирается одной командой:
 
 ```sh
-make release-macos RELEASE_VERSION=1.17.5
+make release-macos RELEASE_VERSION=1.17.6
 ```
 
 Это стамповка версии → `make build-macos` для обеих CGO-архитектур
@@ -81,8 +81,8 @@ make release-macos RELEASE_VERSION=1.17.5
 `make build`, поэтому локальная сборка после релизной не падает. На выходе:
 
 ```
-dist/singctl-1.17.5.pkg
-dist/singctl-1.17.5.dmg
+dist/singctl-1.17.6.pkg
+dist/singctl-1.17.6.dmg
 ```
 
 `release-macos.sh` передаёт `CLI_BIN` явно в `make pkg-macos` и проверяет обе
@@ -162,7 +162,7 @@ xcrun notarytool store-credentials <имя-профиля> \
 есть установка сама по себе ЗАПУСКАЕТ демон. Поставить без автозапуска:
 
 ```sh
-sudo installer -pkg dist/singctl-1.17.5.pkg -target /
+sudo installer -pkg dist/singctl-1.17.6.pkg -target /
 sudo launchctl bootout system /Library/LaunchDaemons/com.singctl.proxy.plist
 ```
 
@@ -220,7 +220,7 @@ productsign: error: Failed to sign the product.
 чужих машинах, для локальной установки не мешает):
 
 ```sh
-make release-macos RELEASE_VERSION=1.17.5 RELEASE_ARGS=--unsigned-installer
+make release-macos RELEASE_VERSION=1.17.6 RELEASE_ARGS=--unsigned-installer
 ```
 
 Флаги комбинируются: `RELEASE_ARGS="--skip-app --unsigned-installer"`.
@@ -228,8 +228,8 @@ make release-macos RELEASE_VERSION=1.17.5 RELEASE_ARGS=--unsigned-installer
 ### Публикация на GitHub
 
 Публичный origin проекта — `https://github.com/ZeiZel/singctl-proxy`. После
-локальной проверки артефактов создай тег `v1.17.5`, отправь его в GitHub и
-прикрепи `dist/singctl-1.17.5.pkg`, `dist/singctl-1.17.5.dmg` и контрольные
+локальной проверки артефактов создай тег `v1.17.6`, отправь его в GitHub и
+прикрепи `dist/singctl-1.17.6.pkg`, `dist/singctl-1.17.6.dmg` и контрольные
 суммы к GitHub Release. GitLab pipeline остаётся дополнительной проверкой и
 зеркальным местом хранения; он не публикует GitHub Release.
 
@@ -239,7 +239,7 @@ make release-macos RELEASE_VERSION=1.17.5 RELEASE_ARGS=--unsigned-installer
 пропустить:
 
 ```sh
-make release-macos RELEASE_VERSION=1.17.5 RELEASE_ARGS=--skip-app
+make release-macos RELEASE_VERSION=1.17.6 RELEASE_ARGS=--skip-app
 ```
 
 ## CLI-флаги
