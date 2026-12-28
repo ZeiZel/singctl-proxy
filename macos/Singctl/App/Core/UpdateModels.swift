@@ -67,6 +67,15 @@ struct UpdateStatus: Codable, Equatable {
     var pendingVersion: String
     var installError: String
     var canCancel: Bool
+    /// Post-install confirmation reported by the daemon after an automatic
+    /// (no-Click) upgrade. When the app relaunches into `confirmedVersion`
+    /// with `upgradeFailed == false`, its notes become the "What's new" modal.
+    var confirmedVersion: String
+    var confirmedReleaseName: String
+    var confirmedReleaseNotes: String
+    var confirmedReleaseURL: String
+    var upgradePending: Bool
+    var upgradeFailed: Bool
 
     init(
         supported: Bool = true,
@@ -100,7 +109,13 @@ struct UpdateStatus: Codable, Equatable {
         total: Int64 = 0,
         pendingVersion: String = "",
         installError: String = "",
-        canCancel: Bool = false
+        canCancel: Bool = false,
+        confirmedVersion: String = "",
+        confirmedReleaseName: String = "",
+        confirmedReleaseNotes: String = "",
+        confirmedReleaseURL: String = "",
+        upgradePending: Bool = false,
+        upgradeFailed: Bool = false
     ) {
         self.supported = supported
         self.currentVersion = currentVersion
@@ -134,6 +149,12 @@ struct UpdateStatus: Codable, Equatable {
         self.pendingVersion = pendingVersion
         self.installError = installError
         self.canCancel = canCancel
+        self.confirmedVersion = confirmedVersion
+        self.confirmedReleaseName = confirmedReleaseName
+        self.confirmedReleaseNotes = confirmedReleaseNotes
+        self.confirmedReleaseURL = confirmedReleaseURL
+        self.upgradePending = upgradePending
+        self.upgradeFailed = upgradeFailed
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -158,6 +179,12 @@ struct UpdateStatus: Codable, Equatable {
         case pendingVersion = "pending_version"
         case installError = "install_error"
         case canCancel = "can_cancel"
+        case confirmedVersion = "update_confirmed_version"
+        case confirmedReleaseName = "confirmed_release_name"
+        case confirmedReleaseNotes = "confirmed_release_notes"
+        case confirmedReleaseURL = "confirmed_release_url"
+        case upgradePending = "upgrade_pending"
+        case upgradeFailed = "upgrade_failed"
     }
 
     init(from decoder: Decoder) throws {
@@ -194,6 +221,12 @@ struct UpdateStatus: Codable, Equatable {
         pendingVersion = try c.decodeIfPresent(String.self, forKey: .pendingVersion) ?? ""
         installError = try c.decodeIfPresent(String.self, forKey: .installError) ?? ""
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel) ?? false
+        confirmedVersion = try c.decodeIfPresent(String.self, forKey: .confirmedVersion) ?? ""
+        confirmedReleaseName = try c.decodeIfPresent(String.self, forKey: .confirmedReleaseName) ?? ""
+        confirmedReleaseNotes = try c.decodeIfPresent(String.self, forKey: .confirmedReleaseNotes) ?? ""
+        confirmedReleaseURL = try c.decodeIfPresent(String.self, forKey: .confirmedReleaseURL) ?? ""
+        upgradePending = try c.decodeIfPresent(Bool.self, forKey: .upgradePending) ?? false
+        upgradeFailed = try c.decodeIfPresent(Bool.self, forKey: .upgradeFailed) ?? false
     }
 }
 
@@ -324,15 +357,18 @@ enum UpdateStage: Equatable {
     }
 
     static func from(status: UpdateStatus) -> UpdateStage {
-        if status.installing { return .installing }
+        // Respect the specific in-flight stage first: the daemon keeps
+        // `installing == true` through the whole hand-off, so checking it
+        // before `stage` would collapse "downloading"/"verifying" into
+        // "installing".
         switch status.stage {
-        case "validating": return .validating
         case "downloading": return .downloading
+        case "validating": return .validating
         case "verifying": return .verifying
         case "staging": return .staging
         case "installing": return .installing
         case "failed": return .failed
-        default: return .idle
+        default: return status.installing ? .installing : .idle
         }
     }
 }
@@ -364,7 +400,7 @@ struct UpdatePresentation: Equatable {
         }
         let stage = UpdateStage.from(status: status)
         if stage.isActive {
-            let pct = Int((clampProgress(status.progress) * 100).rounded())
+            let pct = Int((UpdatePolicy.clampProgress(status.progress) * 100).rounded())
             let detail = status.stageMessage.isEmpty
                 ? "\(stage.label) \(pct)%"
                 : status.stageMessage
@@ -449,6 +485,25 @@ extension UpdatePolicy {
     /// promise "Install and restart" when it cannot confirm that.
     static func willRestart(status: UpdateStatus) -> Bool {
         status.supported && (status.available || UpdateStage.from(status: status).isActive)
+    }
+
+    /// The version a manual (no-Click) installation confirmed, if it is the
+    /// version actually running and the upgrade did not fail. Auto updates
+    /// install while the window may be closed, so after relaunch the offer is
+    /// gone (`available == false`) but the daemon still reports what landed;
+    /// this is what feeds the post-update "What's new" modal in that case.
+    static func confirmedWhatsNew(
+        status: UpdateStatus, currentVersion: String
+    ) -> PendingWhatsNew? {
+        guard status.supported, !status.upgradeFailed else { return nil }
+        let version = status.confirmedVersion
+        guard !version.isEmpty, version == currentVersion else { return nil }
+        return PendingWhatsNew(
+            version: version,
+            releaseName: status.confirmedReleaseName,
+            notes: status.confirmedReleaseNotes,
+            releaseURL: status.confirmedReleaseURL
+        )
     }
 }
 

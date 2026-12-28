@@ -206,7 +206,7 @@ extension Bundle {
         #if SCREENSHOT_HARNESS
         // Keep the command-line fixture legible without a shipping app bundle.
         // This matches App/Info.plist and project.yml (MARKETING_VERSION).
-        return "1.17.3"
+        return "1.17.4"
         #else
         infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
         #endif

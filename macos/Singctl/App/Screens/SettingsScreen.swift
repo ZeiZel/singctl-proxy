@@ -16,6 +16,10 @@ struct SettingsScreen: View {
     @State private var appliedSettings: Settings?
     @State private var autostartMode = "off"
     @State private var socksPortText = ""
+    /// Mirrors the wire `SocksPort == 0` ("use defaults") sentinel. When on,
+    /// the daemon listens on SOCKS 1080 / HTTP 2080; when off, the user gives
+    /// an explicit SOCKS port and HTTP follows at +1.
+    @State private var useDefaultPorts = true
     @State private var clashEnabled = false
     @State private var clashAddr = ""
     @State private var urlTestURL = ""
@@ -30,6 +34,13 @@ struct SettingsScreen: View {
     @State private var sysProxyError: String?
     @State private var showResetConfirm = false
     @State private var isResetting = false
+
+    #if SCREENSHOT_HARNESS
+    /// Preview-only: when set by the screenshot harness for a settings capture,
+    /// the "Software updates" card renders first so the real card is the
+    /// subject instead of being scrolled off the bottom. Never set in the app.
+    static var previewShowUpdatesFirst = false
+    #endif
 
     #if !APPSTORE
     @State private var isStopping = false
@@ -59,6 +70,7 @@ struct SettingsScreen: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Spacing.cardGap) {
+                        if showsUpdatesFirst { updatesCard }
                         appearanceCard
                         generalCard
                         #if !APPSTORE
@@ -73,7 +85,7 @@ struct SettingsScreen: View {
                         #if !APPSTORE
                         sysProxyCard
                         #endif
-                        updatesCard
+                        if !showsUpdatesFirst { updatesCard }
                         maintenanceCard
                         aboutCard
                     }
@@ -129,6 +141,14 @@ struct SettingsScreen: View {
             Button("Reset to defaults", role: .destructive) { resetToDefaults() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This applies default proxy and routing values. Keys and system proxy settings are unchanged.") }
+    }
+
+    private var showsUpdatesFirst: Bool {
+        #if SCREENSHOT_HARNESS
+        return Self.previewShowUpdatesFirst
+        #else
+        return false
+        #endif
     }
 
     // MARK: - Cards
@@ -208,13 +228,38 @@ struct SettingsScreen: View {
     private var connectionCard: some View {
         Card(title: "Connection") {
             VStack(alignment: .leading, spacing: 0) {
-                field("SOCKS port", text: $socksPortText, prompt: "1080")
-                if let portError { validation(portError) }
+                PillToggle(
+                    "Use default ports",
+                    isOn: $useDefaultPorts,
+                    sub: "Listen on SOCKS \(SettingsDraft.defaultSocksPort) and HTTP \(SettingsDraft.defaultHTTPPort) (the daemon's defaults). Turn off to use a custom SOCKS port; the HTTP proxy follows at SOCKS+1."
+                )
+                .padding(.vertical, 10)
+                rowDivider
+                if useDefaultPorts {
+                    infoRow("SOCKS port", value: "\(SettingsDraft.defaultSocksPort) (default)")
+                    rowDivider
+                    infoRow("HTTP port", value: "\(SettingsDraft.defaultHTTPPort) (default)")
+                } else {
+                    field("SOCKS port", text: $socksPortText, prompt: "\(SettingsDraft.defaultSocksPort)")
+                    if let portError { validation(portError) }
+                    rowDivider
+                    infoRow("HTTP port", value: httpPortPreview, valueTone: portError == nil ? .default : .warn)
+                }
+                if let portConflictMessage { validation(portConflictMessage) }
                 rowDivider
                 infoRow("Local listen address", value: "127.0.0.1")
             }
             .disabled(appliedSettings == nil || isApplying || isResetting)
         }
+    }
+
+    /// Effective HTTP port shown next to a custom SOCKS entry (SOCKS+1).
+    private var httpPortPreview: String {
+        guard SettingsDraft.validCustomSocksPort(socksPortText),
+              let socks = Int(socksPortText.trimmingCharacters(in: .whitespaces)) else {
+            return "—"
+        }
+        return "\(socks + 1) (SOCKS+1)"
     }
     #endif
 
@@ -484,8 +529,14 @@ struct SettingsScreen: View {
 
     #if !APPSTORE
     private var portError: String? {
-        guard SettingsDraft.validPort(socksPortText) else {
-            return socksPortText.isEmpty ? "Enter a SOCKS port from 1 to 65535." : "SOCKS port must be a whole number from 1 to 65535."
+        // Default ports are always valid; only a custom SOCKS port needs a
+        // value, and it must leave room for the HTTP port at SOCKS+1.
+        if useDefaultPorts { return nil }
+        if socksPortText.isEmpty {
+            return "Enter a SOCKS port from 1 to \(SettingsDraft.maxCustomSocksPort)."
+        }
+        guard SettingsDraft.validCustomSocksPort(socksPortText) else {
+            return "SOCKS port must be a whole number from 1 to \(SettingsDraft.maxCustomSocksPort) (HTTP uses SOCKS+1)."
         }
         return nil
     }
@@ -500,9 +551,13 @@ struct SettingsScreen: View {
 
     private var portConflictMessage: String? {
         #if !APPSTORE
-        guard SettingsDraft.hasPortConflict(socksPort: socksPortText, clashEnabled: clashEnabled, clashAddress: clashAddr),
-              let socks = Int(socksPortText.trimmingCharacters(in: .whitespaces)) else { return nil }
-        return "SOCKS port and Clash API address use the same port (\(socks)). Choose another port before applying."
+        // Under defaults the clash address never collides with 1080/2080 via
+        // the default clash port (9090), so only custom ports need the check.
+        guard !useDefaultPorts else { return nil }
+        guard let port = SettingsDraft.customPortConflict(
+            socksPort: socksPortText, clashEnabled: clashEnabled, clashAddress: clashAddr
+        ) else { return nil }
+        return "SOCKS/HTTP port and Clash API address use the same port (\(port)). Choose another port before applying."
         #else
         return nil
         #endif
@@ -579,7 +634,12 @@ struct SettingsScreen: View {
 
     private func populate(from settings: Settings) {
         autostartMode = settings.autostartMode ?? "off"
-        socksPortText = String(settings.socksPort)
+        // Wire 0 means "daemon defaults" → show the defaults toggle on and
+        // keep the custom field pre-filled with the effective SOCKS port so
+        // turning the toggle off starts from a sensible value and never
+        // marks the form dirty on load.
+        useDefaultPorts = SettingsDraft.usesDefaultPorts(settings.socksPort)
+        socksPortText = String(SettingsDraft.effectiveSocksPort(settings.socksPort))
         clashEnabled = settings.clashEnabled
         clashAddr = settings.clashAddr
         urlTestURL = settings.urlTestURL
@@ -592,9 +652,18 @@ struct SettingsScreen: View {
     private func buildSettings() -> Settings? {
         guard let tolerance = Int(urlTestToleranceText.trimmingCharacters(in: .whitespaces)) else { return nil }
         #if !APPSTORE
-        guard let socks = Int(socksPortText.trimmingCharacters(in: .whitespaces)) else { return nil }
+        let socks: Int
+        if useDefaultPorts {
+            // Preserve the wire sentinel so HTTP stays at its real default
+            // (2080) instead of drifting to 1081.
+            socks = 0
+        } else {
+            guard SettingsDraft.validCustomSocksPort(socksPortText),
+                  let value = Int(socksPortText.trimmingCharacters(in: .whitespaces)) else { return nil }
+            socks = value
+        }
         #else
-        let socks = Int(socksPortText.trimmingCharacters(in: .whitespaces)) ?? appliedSettings?.socksPort ?? 1080
+        let socks = Int(socksPortText.trimmingCharacters(in: .whitespaces)) ?? appliedSettings?.socksPort ?? 0
         #endif
         return Settings(
             socksPort: socks, clashEnabled: clashEnabled, clashAddr: clashAddr,
@@ -631,7 +700,8 @@ struct SettingsScreen: View {
     private func resetToDefaults() {
         guard !isBusy else { return }
         autostartMode = "off"
-        socksPortText = "1080"
+        useDefaultPorts = true
+        socksPortText = String(SettingsDraft.defaultSocksPort)
         clashEnabled = false
         clashAddr = "127.0.0.1:9090"
         urlTestURL = "https://www.gstatic.com/generate_204"

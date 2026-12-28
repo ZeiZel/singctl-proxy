@@ -101,7 +101,6 @@ struct UpdatePopupCard: View {
     }
 
     @ViewBuilder
-    @ViewBuilder
     private var content: some View {
         if let status {
             if stage.isActive {
@@ -124,7 +123,7 @@ struct UpdatePopupCard: View {
     private func offerFace(_ status: UpdateStatus) -> some View {
         VStack(alignment: .leading, spacing: Spacing.md) {
             if !status.releaseNotes.isEmpty {
-                CollapsibleNotes(notes: status.releaseNotes, collapsedLines: 4)
+                CollapsibleNotes(notes: status.releaseNotes, collapsedLines: 3)
             }
             HStack(spacing: Spacing.sm) {
                 if status.assetSize > 0 {
@@ -511,7 +510,7 @@ struct UpdateSettingsSection: View {
                 }
                 .padding(.vertical, 10)
                 rowDivider
-                Text("Updates install only between these times, so a restart never interrupts you at midnight. Overnight windows such as 22:00–06:00 are supported.")
+                Text("Updates install only inside this window. Overnight windows such as 22:00–06:00 are supported.")
                     .font(.appCaption)
                     .foregroundStyle(Color.sTextFaint)
                     .padding(.vertical, 10)

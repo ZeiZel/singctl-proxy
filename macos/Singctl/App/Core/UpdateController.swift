@@ -71,6 +71,11 @@ final class UpdateController: ObservableObject {
     private var checkTimerTask: Task<Void, Never>?
     private var jitterProvider: () -> TimeInterval
     private var autoApplyInFlight = 0
+    /// Non-zero right after a scheduled/manual check: keeps the status poll
+    /// loop alive for a few ticks so a background offer that the daemon
+    /// surfaces only via a follow-up `status()` (not the check reply itself)
+    /// is still detected and popped even when `available` starts false.
+    private var postCheckPollTicks = 0
 
     init(
         service: UpdateService,
@@ -104,6 +109,28 @@ final class UpdateController: ObservableObject {
 
     static func clearPendingWhatsNew(from defaults: UserDefaults) {
         defaults.removeObject(forKey: pendingWhatsNewKey)
+    }
+
+    /// One-time "What's new" after an *automatic* upgrade: the daemon confirmed
+    /// a version that is now the running build. Deduped with the same
+    /// `update.lastShownWhatsNewVersion` marker as the click-install path, so
+    /// an auto upgrade never shows the notes twice. Safe to call on every
+    /// status refresh: it is a no-op once the version has been shown.
+    func presentConfirmedWhatsNewIfNeeded(status st: UpdateStatus) {
+        let current = currentVersionProvider()
+        guard let pending = UpdatePolicy.confirmedWhatsNew(status: st, currentVersion: current) else {
+            return
+        }
+        guard defaults.string(forKey: Self.shownWhatsNewKey) != current else { return }
+        defaults.set(current, forKey: Self.shownWhatsNewKey)
+        // A click-install that already queued the identical version must not
+        // produce a second modal; drop the pending marker when it matches.
+        if Self.loadPendingWhatsNew(from: defaults)?.version == current {
+            Self.clearPendingWhatsNew(from: defaults)
+        }
+        // Prefer richer notes from an earlier pending payload when present.
+        if let richer = whatsNew, richer.version == current { return }
+        whatsNew = pending
     }
 
     /// Shows the What's new modal once after the app actually restarted into
@@ -203,7 +230,10 @@ final class UpdateController: ObservableObject {
                 let interesting = self.status?.installing == true
                     || self.status?.available == true
                     || (self.status?.auto.enabled ?? false)
+                    || self.postCheckPollTicks > 0
+                    || self.isChecking
                 guard interesting else { continue }
+                if self.postCheckPollTicks > 0 { self.postCheckPollTicks -= 1 }
                 await self.refreshStatus(preserveAutoDraft: true)
                 self.evaluatePopup()
             }
@@ -239,6 +269,10 @@ final class UpdateController: ObservableObject {
         isChecking = true
         defer { isChecking = false }
         defaults.set(now(), forKey: Self.lastCheckKey)
+        // Keep the poll loop warm for a few ticks after any check so a
+        // background offer surfaced by a follow-up status() refresh is caught
+        // even though available was false in the check reply.
+        postCheckPollTicks = max(postCheckPollTicks, 4)
         do {
             let st = try await service.check(manual: manual)
             apply(status: st, preserveAutoDraft: false)
@@ -253,10 +287,11 @@ final class UpdateController: ObservableObject {
                 if !st.lastError.isEmpty && st.available {
                     forcePopup = true
                 }
-            } else if st.available {
-                evaluatePopup()
             }
-            if forceShow || forcePopup { evaluatePopup() }
+            // Automatic and manual checks both re-evaluate: a background offer
+            // may have appeared even when this reply's available is false.
+            evaluatePopup()
+            if forceShow { evaluatePopup() }
         } catch {
             if manual { actionError = error.localizedDescription }
             await refreshStatus(preserveAutoDraft: false)
@@ -380,6 +415,10 @@ final class UpdateController: ObservableObject {
         if !preserveAutoDraft || autoApplyInFlight == 0 {
             autoSettings = st.auto
         }
+        // Auto (no-Click) upgrades install while the app may be closed; once we
+        // observe a status where the running build equals the confirmed version
+        // its notes feed the one-time post-update modal.
+        presentConfirmedWhatsNewIfNeeded(status: st)
         evaluatePopup()
     }
 

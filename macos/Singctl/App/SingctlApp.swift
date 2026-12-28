@@ -447,41 +447,65 @@ struct RootView: View {
             Color.sCanvas
         }
         .overlay(alignment: .bottom) {
-            UpdatePopupHost(controller: updates)
+            UpdateSurfaceHost(controller: updates, surface: .popup)
                 .padding(.trailing, Spacing.lg)
                 .padding(.bottom, Spacing.lg)
         }
-        .sheet(item: updateWhatsNewBinding) { pending in
-            WhatsNewSheet(pending: pending) {
-                updates?.dismissWhatsNew()
-            }
+        .overlay {
+            UpdateSurfaceHost(controller: updates, surface: .sheet)
         }
-    }
-
-    /// Bridges the controller's optional `whatsNew` to a sheet. A binding
-    /// whose setter clears the value keeps dismissal in one place.
-    private var updateWhatsNewBinding: Binding<PendingWhatsNew?> {
-        Binding(
-            get: { updates?.whatsNew },
-            set: { newValue in if newValue == nil { updates?.dismissWhatsNew() } }
-        )
     }
 }
 
-/// Hosts the update popup as a bottom-trailing overlay, with an animated
-/// slide/fade and a scrim-free dismissal. Renders nothing when the controller
-/// is absent or `showPopup` is false. Escape-style dismissal is handled by
-/// rejecting the whole card, so a stray click never installs anything.
-private struct UpdatePopupHost: View {
+/// Observed host for an updater surface. Environment values do not publish, so
+/// the optional controller is unwrapped into an `@ObservedObject` child; that
+/// child re-renders whenever `showPopup`/`whatsNew` is set asynchronously
+/// (startup check, background offer, auto-upgrade confirmation) even if the
+/// surface was previously not shown. The popup and the post-update modal never
+/// appear together: while the modal is up the popup is suppressed.
+private struct UpdateSurfaceHost: View {
+    enum Surface { case popup, sheet }
     let controller: UpdateController?
+    let surface: Surface
 
     var body: some View {
-        if let controller, controller.showPopup {
-            UpdatePopupCard(controller: controller) {
-                controller.showPopup = false
+        if let controller {
+            UpdateSurfaceObserved(controller: controller, surface: surface)
+        }
+    }
+}
+
+private struct UpdateSurfaceObserved: View {
+    @ObservedObject var controller: UpdateController
+    let surface: UpdateSurfaceHost.Surface
+
+    var body: some View {
+        switch surface {
+        case .popup:
+            if controller.showPopup && controller.whatsNew == nil {
+                UpdatePopupCard(controller: controller) {
+                    controller.showPopup = false
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .animation(.easeOut(duration: 0.2), value: controller.showPopup)
             }
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-            .animation(.easeOut(duration: 0.2), value: controller.showPopup)
+        case .sheet:
+            if let pending = controller.whatsNew {
+                // Rendered as an in-window modal (not a system `.sheet`) so the
+                // preview harness and the shipping app present it identically
+                // and it reliably appears over a plain `NSHostingView` root.
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture { controller.dismissWhatsNew() }
+                    WhatsNewSheet(pending: pending) {
+                        controller.dismissWhatsNew()
+                    }
+                    .padding(Spacing.lg)
+                }
+                .transition(.opacity)
+                .animation(.easeOut(duration: 0.18), value: controller.whatsNew?.version)
+            }
         }
     }
 }
