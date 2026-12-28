@@ -32,6 +32,7 @@ import os.log
 struct SingctlApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store: LiveStore
+    @StateObject private var updates: UpdateController
     private let backend: Backend
 
     init() {
@@ -39,6 +40,9 @@ struct SingctlApp: App {
         self.backend = backend
         let liveStore = LiveStore(backend: backend)
         _store = StateObject(wrappedValue: liveStore)
+        // One app-wide updater coordinator; the Developer-ID build talks to
+        // the daemon's UPDATE-* verbs, the App Store build is a no-op.
+        _updates = StateObject(wrappedValue: UpdateController(service: SingctlApp.makeUpdateService()))
         // Hand the AppDelegate (already constructed by the adaptor above)
         // the SAME instances rather than letting it create its own, so
         // there's exactly one poll loop and one backend for the whole app.
@@ -54,11 +58,21 @@ struct SingctlApp: App {
         #endif
     }
 
+    private static func makeUpdateService() -> UpdateService {
+        #if APPSTORE
+        return UnsupportedUpdateService()
+        #else
+        return DaemonUpdateService()
+        #endif
+    }
+
     var body: some Scene {
         WindowGroup("Singctl", id: "main") {
             RootView()
                 .environmentObject(store)
+                .environmentObject(updates)
                 .environment(\.backend, backend)
+                .environment(\.updateController, updates)
                 .appTheme()
                 .onAppear {
                     // NOTE: store.start()/stop() is intentionally NOT tied to
@@ -71,6 +85,10 @@ struct SingctlApp: App {
                     // so this is a harmless no-op on the common path where
                     // the window is already open at launch.
                     store.start()
+                    // Idempotent: the first .onAppear runs the startup check,
+                    // surfaces a pending "What's new" modal and starts the
+                    // daily re-check; later window opens are no-ops.
+                    updates.start()
                     #if !APPSTORE
                     // Headless/scripted activation: `open -a Singctl --args
                     // --activate-netext` submits the system-extension
@@ -84,6 +102,26 @@ struct SingctlApp: App {
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 760)
+    }
+}
+
+/// App Store build has no GitHub/daemon updater; the UI disables itself.
+@MainActor
+final class UnsupportedUpdateService: UpdateService {
+    func status() async throws -> UpdateStatus { unsupported }
+    func check(manual: Bool) async throws -> UpdateStatus { unsupported }
+    func install(version: String, token: String) async throws -> UpdateStatus { unsupported }
+    func cancel() async throws -> UpdateStatus { unsupported }
+    func configure(_ auto: UpdateAutoSettings) async throws -> UpdateStatus { unsupported }
+    func later(version: String) async throws -> UpdateStatus { unsupported }
+    func skip(version: String) async throws -> UpdateStatus { unsupported }
+
+    private var unsupported: UpdateStatus {
+        UpdateStatus(
+            supported: false,
+            currentVersion: Bundle.main.appVersion,
+            limitation: "Updates are delivered through the Mac App Store in this build."
+        )
     }
 }
 #endif
@@ -380,6 +418,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 /// for the selected one.
 struct RootView: View {
     @EnvironmentObject private var store: LiveStore
+    @Environment(\.updateController) private var updates
     @StateObject private var navigation: NavigationModel
 
     init(initialSection: Section = .dashboard) {
@@ -406,6 +445,43 @@ struct RootView: View {
         .background(Color.sCanvas)
         .containerBackground(for: .window) {
             Color.sCanvas
+        }
+        .overlay(alignment: .bottom) {
+            UpdatePopupHost(controller: updates)
+                .padding(.trailing, Spacing.lg)
+                .padding(.bottom, Spacing.lg)
+        }
+        .sheet(item: updateWhatsNewBinding) { pending in
+            WhatsNewSheet(pending: pending) {
+                updates?.dismissWhatsNew()
+            }
+        }
+    }
+
+    /// Bridges the controller's optional `whatsNew` to a sheet. A binding
+    /// whose setter clears the value keeps dismissal in one place.
+    private var updateWhatsNewBinding: Binding<PendingWhatsNew?> {
+        Binding(
+            get: { updates?.whatsNew },
+            set: { newValue in if newValue == nil { updates?.dismissWhatsNew() } }
+        )
+    }
+}
+
+/// Hosts the update popup as a bottom-trailing overlay, with an animated
+/// slide/fade and a scrim-free dismissal. Renders nothing when the controller
+/// is absent or `showPopup` is false. Escape-style dismissal is handled by
+/// rejecting the whole card, so a stray click never installs anything.
+private struct UpdatePopupHost: View {
+    let controller: UpdateController?
+
+    var body: some View {
+        if let controller, controller.showPopup {
+            UpdatePopupCard(controller: controller) {
+                controller.showPopup = false
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .animation(.easeOut(duration: 0.2), value: controller.showPopup)
         }
     }
 }

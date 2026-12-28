@@ -51,6 +51,10 @@ var slowCommands = map[string]bool{
 	"SYSPROXY-SET":    true,
 	"SYSPROXY-CONFIG": true,
 	"SYSPROXY-IMPORT": true,
+	// UPDATE-CHECK performs the bounded GitHub metadata request (with ETag
+	// revalidation and limited retries); the download/install itself is
+	// asynchronous and polled via UPDATE-STATUS.
+	"UPDATE-CHECK": true,
 }
 
 // DeadlineFor returns the deadline that applies to cmd (case-insensitive):

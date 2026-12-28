@@ -32,6 +32,10 @@ struct SingctlPreviewMain {
             runProxyChecks()
             return
         }
+        if CommandLine.arguments.contains("--update-checks") {
+            runUpdateChecks()
+            return
+        }
         let options = CaptureOptions(arguments: Array(CommandLine.arguments.dropFirst()))
         let controlState = PreviewControlState()
         let control = ControlClient(
@@ -66,11 +70,33 @@ struct SingctlPreviewMain {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
+        // Deterministic updater coordinator backed by the in-memory fixture
+        // service. It never touches the control socket or UserDefaults: the
+        // popup and the post-update modal are forced open by the capture
+        // options so `--update offer|postinstall` render on demand.
+        let updateService = FixtureUpdateService(preset: options.updatePreset)
+        let updateController = UpdateController(
+            service: updateService,
+            defaults: UpdateController.fixtureDefaults(),
+            currentVersion: { updateService.currentVersion }
+        )
+        updateController.setStatusForHarness(updateService.presetStatus)
+        updateController.autoSettings = updateService.presetStatus.auto
+        switch options.updateScreen {
+        case .offer:
+            updateController.showPopup = true
+        case .postinstall:
+            updateController.whatsNew = updateService.previewWhatsNew
+        case .none:
+            break
+        }
+
         let content = PreviewPresentation {
             RootView(initialSection: options.section)
                 .environmentObject(store)
                 .environment(\.backend, backend)
                 .environment(\.controlClient, control)
+                .environment(\.updateController, updateController)
                 .appTheme()
                 .environment(\.controlActiveState, .key)
         }
@@ -1168,12 +1194,21 @@ private struct CaptureOptions {
     let colorScheme: ColorScheme
     let canvasSize: CGSize
     let output: URL
+    /// Which updater surface to force open for the capture.
+    let updateScreen: UpdateCapture
+    /// Deterministic updater fixture flavor for `--update`.
+    let updatePreset: UpdateFixture
+
+    enum UpdateCapture { case none, offer, postinstall }
 
     init(arguments: [String]) {
         func value(after flag: String) -> String? {
             guard let i = arguments.firstIndex(of: flag), arguments.indices.contains(i + 1) else { return nil }
             return arguments[i + 1]
         }
+        // `--update offer|postinstall|settings` is sugar for an update
+        // capture: it forces the relevant screen and opens the surface.
+        let updateArg = value(after: "--update")
         switch value(after: "--screen") {
         case "dashboard": section = .dashboard
         case "proxies": section = .proxies
@@ -1188,14 +1223,32 @@ private struct CaptureOptions {
         case "logs": section = .logs
         #endif
         case "settings": section = .settings
+        case "update", "updates": section = .settings
         default: section = .dashboard
+        }
+        // Update captures imply Settings; the popup overlays whatever screen
+        // is underneath but the notes/settings context stays the anchor.
+        if updateArg != nil { section = .settings }
+        switch updateArg {
+        case "offer": updateScreen = .offer
+        case "postinstall", "notes", "whatsnew": updateScreen = .postinstall
+        default: updateScreen = .none
+        }
+        switch updateArg {
+        case "progress", "downloading": updatePreset = .downloading
+        case "failed", "error": updatePreset = .failed
+        case "scheduled", "window": updatePreset = .scheduled
+        default: updatePreset = .available
         }
         // Dark is the representative README appearance. Light remains an
         // explicit opt-in for alternate visual QA captures.
         colorScheme = value(after: "--appearance") == "light" ? .light : .dark
         let narrow = value(after: "--width") == "narrow"
         canvasSize = narrow ? CGSize(width: 980, height: 860) : CGSize(width: 1400, height: 920)
-        output = URL(fileURLWithPath: value(after: "--output") ?? "docs/images/singctl-swiftui-dashboard.png")
+        let defaultName = updateScreen == .none
+            ? "docs/images/singctl-swiftui-dashboard.png"
+            : "docs/images/singctl-swiftui-update-\(updateArg ?? "offer").png"
+        output = URL(fileURLWithPath: value(after: "--output") ?? defaultName)
     }
 }
 
@@ -1648,5 +1701,315 @@ private final class DemoBackend: Backend {
         case .settings:
             return didReadSettings && didReadSystemProxy
         }
+    }
+}
+
+// MARK: - Updater fixtures (deterministic, no live touch)
+
+/// One of a handful of fixed updater states a capture or check can request.
+private enum UpdateFixture {
+    case available      // a verified release is on offer
+    case downloading    // mid-install progress
+    case failed         // installation failed
+    case scheduled      // auto-install opted in with a daily window
+}
+
+/// In-memory `UpdateService`.
+
+/// Never opens the control socket: it starts from a fixed `UpdateStatus` and
+/// returns it (or a deterministic next step) for each verb. `configure`/
+/// `later`/`skip` echo a mutated status so the UI can be driven end to end
+/// without a daemon. It also has no UserDefaults side effects by itself; the
+/// controller is instantiated with `UpdateController.fixtureDefaults()`.
+@MainActor
+private final class FixtureUpdateService: UpdateService {
+    let currentVersion = "1.17.3"
+    private(set) var presetStatus: UpdateStatus
+    private(set) var verbs: [String] = []
+
+    var previewWhatsNew: PendingWhatsNew {
+        PendingWhatsNew(
+            version: "1.17.4",
+            releaseName: "Singctl 1.17.4",
+            notes: FixtureUpdateService.notes,
+            releaseURL: "https://github.com/ZeiZel/singctl-proxy/releases/tag/v1.17.4"
+        )
+    }
+
+    static let notes = """
+    ## What's new
+    - Signed GitHub updates install from inside the app.
+    - Choose Later (24h) or Skip per release; a manual check always re-offers.
+    - Opt in to automatic installs, immediately or in a daily window.
+    - The app relaunches itself and shows these notes once after updating.
+    """
+
+    init(preset: UpdateFixture) {
+        switch preset {
+        case .available:
+            presetStatus = FixtureUpdateService.available
+        case .downloading:
+            presetStatus = FixtureUpdateService.downloading
+        case .failed:
+            presetStatus = FixtureUpdateService.failed
+        case .scheduled:
+            presetStatus = FixtureUpdateService.scheduled
+        }
+    }
+
+    private static let available = UpdateStatus(
+        supported: true,
+        currentVersion: "1.17.3",
+        latestVersion: "1.17.4",
+        available: true,
+        releaseName: "Singctl 1.17.4",
+        releaseNotes: notes,
+        releaseURL: "https://github.com/ZeiZel/singctl-proxy/releases/tag/v1.17.4",
+        publishedAt: "2026-12-27T18:00:00Z",
+        assetName: "Singctl-1.17.4.pkg",
+        assetSize: 18_940_000,
+        token: "fixture-token",
+        checkedAt: "2026-12-28T09:00:00Z",
+        nextCheckAt: "2026-12-29T09:00:00Z",
+        auto: .defaults
+    )
+
+    private static let downloading = UpdateStatus(
+        supported: true,
+        currentVersion: "1.17.3",
+        latestVersion: "1.17.4",
+        available: true,
+        releaseName: "Singctl 1.17.4",
+        releaseNotes: notes,
+        releaseURL: "https://github.com/ZeiZel/singctl-proxy/releases/tag/v1.17.4",
+        assetSize: 18_940_000,
+        token: "fixture-token",
+        checkedAt: "2026-12-28T09:00:00Z",
+        installing: true,
+        stage: "downloading",
+        stageMessage: "Downloading the update… 62%",
+        progress: 0.62,
+        downloaded: 11_742_800,
+        total: 18_940_000,
+        canCancel: true
+    )
+
+    private static let failed = UpdateStatus(
+        supported: true,
+        currentVersion: "1.17.3",
+        latestVersion: "1.17.4",
+        available: true,
+        releaseName: "Singctl 1.17.4",
+        token: "fixture-token",
+        checkedAt: "2026-12-28T09:00:00Z",
+        stage: "failed",
+        stageMessage: "The package signature could not be verified.",
+        installError: "The package signature could not be verified."
+    )
+
+    private static let scheduled: UpdateStatus = {
+        var s = available
+        s.auto = UpdateAutoSettings(enabled: true, mode: "window", start: "00:00", end: "06:00")
+        return s
+    }()
+
+    func status() async throws -> UpdateStatus { record("UPDATE-STATUS"); return presetStatus }
+    func check(manual: Bool) async throws -> UpdateStatus { record("UPDATE-CHECK"); return presetStatus }
+    func install(version: String, token: String) async throws -> UpdateStatus {
+        record("UPDATE-INSTALL"); return FixtureUpdateService.downloading
+    }
+    func cancel() async throws -> UpdateStatus {
+        record("UPDATE-CANCEL")
+        var s = presetStatus
+        s.installing = false; s.stage = "idle"; s.progress = 0; s.canCancel = false; s.stageMessage = ""
+        presetStatus = s
+        return s
+    }
+    func configure(_ auto: UpdateAutoSettings) async throws -> UpdateStatus {
+        record("UPDATE-CONFIGURE")
+        var s = presetStatus; s.auto = auto; presetStatus = s; return s
+    }
+    func later(version: String) async throws -> UpdateStatus {
+        record("UPDATE-LATER")
+        var s = presetStatus
+        s.laterVersion = version; s.laterUntil = "2026-12-29T09:00:00Z"; presetStatus = s
+        return s
+    }
+    func skip(version: String) async throws -> UpdateStatus {
+        record("UPDATE-SKIP")
+        var s = presetStatus; s.skippedVersion = version; presetStatus = s; return s
+    }
+
+    private func record(_ verb: String) { verbs.append(verb) }
+}
+
+extension UpdateController {
+    /// A disposable suite so the preview harness never writes production
+    /// `update.*` keys (pending What's new, last check, shown marker).
+    static func fixtureDefaults() -> UserDefaults {
+        let suite = "com.singctl.preview.updates-checks"
+        let defaults = UserDefaults(suiteName: suite) ?? .standard
+        defaults.removePersistentDomain(forName: suite)
+        return defaults
+    }
+}
+
+extension SingctlPreviewMain {
+    /// Pure, in-memory checks for the updater presentation rules and the
+    /// controller's Later/Skip/install/What's-new flow. No daemon, socket,
+    /// network or production defaults are touched.
+    @MainActor
+    static func runUpdateChecks() {
+        // Presentation: available -> accent offer, OFF by default.
+        let available = UpdateStatus(
+            supported: true, currentVersion: "1.17.3", latestVersion: "1.17.4", available: true,
+            releaseName: "Singctl 1.17.4", releaseNotes: "- a\n## b\n- c",
+            releaseURL: "https://github.com/ZeiZel/singctl-proxy/releases/tag/v1.17.4",
+            publishedAt: "2026-12-27T18:00:00Z", assetSize: 18_940_000, token: "tok",
+            auto: .defaults
+        )
+        precondition(UpdateAutoSettings.defaults.enabled == false, "Auto-install must default OFF")
+        let offer = UpdatePresentation.make(status: available, isChecking: false)
+        precondition(offer.headline == "Version 1.17.4 is available")
+        precondition(offer.tone == .accent)
+
+        // Progress clamps and formatting.
+        var downloading = available
+        downloading.installing = true
+        downloading.stage = "downloading"
+        downloading.progress = 1.4
+        downloading.downloaded = 5_000_000
+        downloading.total = 10_000_000
+        precondition(UpdatePolicy.clampProgress(downloading.progress) == 1)
+        precondition(UpdatePolicy.downloadProgressText(downloading) == "4.8 MB of 9.5 MB")
+        precondition(UpdateStage.from(status: downloading) == .downloading)
+        precondition(UpdateStage.from(status: downloading).isActive)
+
+        // Failed stage surfaces the error and danger tone.
+        var failed = available
+        failed.stage = "failed"
+        failed.installError = "signature mismatch"
+        let failedPresentation = UpdatePresentation.make(status: failed, isChecking: false)
+        precondition(failedPresentation.headline == "Update failed" && failedPresentation.tone == .danger)
+        precondition(failedPresentation.detail == "signature mismatch")
+
+        // Up-to-date tone is ok, not accent.
+        var current = available
+        current.available = false
+        let upToDate = UpdatePresentation.make(status: current, isChecking: false)
+        precondition(upToDate.tone == .ok)
+
+        // Window labels + validation.
+        precondition(UpdatePolicy.windowLabel(start: "0:0", end: "6:0") == "Every day, 00:00–06:00")
+        precondition(UpdatePolicy.validateAuto(UpdateAutoSettings(enabled: true, mode: "window", start: "00:00", end: "00:00")) != nil)
+        precondition(UpdatePolicy.validateAuto(UpdateAutoSettings(enabled: true, mode: "window", start: "22:00", end: "06:00")) == nil)
+        precondition(UpdatePolicy.validateAuto(UpdateAutoSettings(enabled: true, mode: "every", start: "00:00", end: "06:00")) == nil)
+
+        // Notes render as structured lines, markers stripped.
+        let notes = UpdateNotes.lines("- one\n## Two\n**bold** body\n\n- three")
+        precondition(notes.first?.kind == .bullet && notes.first?.text == "one")
+        precondition(notes.contains { $0.kind == .heading && $0.text == "Two" })
+        precondition(notes.contains { $0.kind == .body && $0.text == "bold body" })
+        precondition(UpdateNotes.lines("- one\n\n\n").last?.kind != .spacer)
+
+        // Popup gating: skipped/later suppressed by policy, available shown.
+        let now = Date(timeIntervalSince1970: 1_766_000_000)
+        precondition(UpdatePolicy.shouldPresentPopup(status: available, now: now))
+        var skipped = available; skipped.skippedVersion = "1.17.4"
+        precondition(!UpdatePolicy.shouldPresentPopup(status: skipped, now: now))
+        var later = available
+        later.laterVersion = "1.17.4"
+        later.laterUntil = ISO8601DateFormatter().string(from: now.addingTimeInterval(3600))
+        precondition(!UpdatePolicy.shouldPresentPopup(status: later, now: now))
+
+        // Restricted release link only accepts the project's GitHub /releases/.
+        precondition(UpdatePolicy.allowedReleaseURL(available.releaseURL) != nil)
+        precondition(UpdatePolicy.allowedReleaseURL("https://evil.example/repo/releases/x") == nil)
+        precondition(UpdatePolicy.allowedReleaseURL("http://github.com/ZeiZel/singctl-proxy/releases/x") == nil)
+
+        // Controller flow through the in-memory service.
+        runUpdateControllerChecks()
+        print("Update presentation and controller checks passed")
+    }
+
+    @MainActor
+    private static func runUpdateControllerChecks() {
+        let suite = "com.singctl.preview.updates-checks"
+        let defaults = UpdateController.fixtureDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        // Drive one async controller step on the main run loop without
+        // deadlocking: schedule the work, then pump the loop until done.
+        func run(_ start: @escaping @MainActor () async -> Void) {
+            var done = false
+            Task { @MainActor in
+                await start()
+                done = true
+            }
+            let deadline = Date(timeIntervalSinceNow: 3)
+            while !done, Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            precondition(done, "update controller step did not complete")
+        }
+
+        // Later -> popup dismissed for the session, service saw UPDATE-LATER.
+        let laterService = FixtureUpdateService(preset: .available)
+        let laterController = UpdateController(
+            service: laterService, defaults: defaults, currentVersion: { "1.17.3" }
+        )
+        laterController.setStatusForHarness(laterService.presetStatus)
+        run { await laterController.later() }
+        precondition(laterService.verbs.contains("UPDATE-LATER"))
+        precondition(!laterController.showPopup)
+
+        // Skip -> service saw UPDATE-SKIP.
+        let skipService = FixtureUpdateService(preset: .available)
+        let skipController = UpdateController(service: skipService, defaults: defaults, currentVersion: { "1.17.3" })
+        skipController.setStatusForHarness(skipService.presetStatus)
+        run { await skipController.skip() }
+        precondition(skipService.verbs.contains("UPDATE-SKIP"))
+
+        // installNow -> UPDATE-INSTALL and a pending What's new marker written
+        // to the fixture suite only.
+        let installService = FixtureUpdateService(preset: .available)
+        let installController = UpdateController(service: installService, defaults: defaults, currentVersion: { "1.17.3" })
+        installController.setStatusForHarness(installService.presetStatus)
+        run { await installController.installNow() }
+        precondition(installService.verbs.contains("UPDATE-INSTALL"))
+        precondition(UpdateController.loadPendingWhatsNew(from: defaults)?.version == "1.17.4")
+
+        // After the app restarts into 1.17.4, the pending notes are shown once.
+        let whatsNewController = UpdateController(
+            service: FixtureUpdateService(preset: .available), defaults: defaults,
+            currentVersion: { "1.17.4" }
+        )
+        whatsNewController.presentPendingWhatsNewIfNeeded()
+        precondition(whatsNewController.whatsNew?.version == "1.17.4")
+        let shownTwice = UpdateController(
+            service: FixtureUpdateService(preset: .available), defaults: defaults,
+            currentVersion: { "1.17.4" }
+        )
+        shownTwice.presentPendingWhatsNewIfNeeded()
+        precondition(shownTwice.whatsNew == nil, "What's new must show only once per version")
+
+        // Auto-install OFF by default; configure echoes a scheduled window.
+        let autoService = FixtureUpdateService(preset: .available)
+        let autoController = UpdateController(service: autoService, defaults: defaults, currentVersion: { "1.17.3" })
+        autoController.setStatusForHarness(autoService.presetStatus)
+        precondition(autoController.autoSettings.enabled == false)
+        run {
+            autoController.setAutoSettings(
+                UpdateAutoSettings(enabled: true, mode: "window", start: "00:00", end: "06:00")
+            )
+            // Give the in-flight configure Task a tick to apply.
+            var spins = 0
+            while !autoService.verbs.contains("UPDATE-CONFIGURE"), spins < 80 {
+                try? await Task.sleep(nanoseconds: 5_000_000)
+                spins += 1
+            }
+        }
+        precondition(autoService.verbs.contains("UPDATE-CONFIGURE"))
+        precondition(autoController.autoSettings.mode == "window")
     }
 }

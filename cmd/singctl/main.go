@@ -52,6 +52,7 @@ import (
 	"singctl/internal/singbox"
 	"singctl/internal/sub"
 	"singctl/internal/types"
+	"singctl/internal/updater"
 )
 
 const pollInterval = 2 * time.Second
@@ -446,7 +447,7 @@ func tailFile(ctx context.Context, path string) error {
 
 // registerControl wires the control-socket commands a remote invocation uses to
 // drive this running instance.
-func registerControl(srv *control.Server, executor *app.Executor, stop func(), startedAt string) {
+func registerControl(srv *control.Server, executor *app.Executor, stop func(), startedAt string, updateMgr *updater.Manager) {
 	srv.Handle("STATUS", func(string) (string, error) {
 		cisco, bypass, phys := executor.CoexistStatus()
 		data, _ := json.Marshal(control.Status{
@@ -827,6 +828,90 @@ func registerControl(srv *control.Server, executor *app.Executor, stop func(), s
 	srv.Handle("FIREWALL-REMOVE", func(arg string) (string, error) {
 		return "OK", executor.FirewallRemove(context.Background(), strings.TrimSpace(arg))
 	})
+
+	// UPDATE-*: the signed macOS pkg updater. The control socket accepts only
+	// a mode selector, the offered version + consent token, or the auto policy
+	// — never a URL, filesystem path or command. Source URLs are compiled in
+	// and package trust is anchored by the Apple Developer ID Installer
+	// signature (Team S3UCF4USYC) plus SHA-256 from the release metadata.
+	if updateMgr == nil {
+		updateMgr = updater.NewManager(updater.Options{CurrentVersion: "dev"})
+	}
+	updateJSON := func(st updater.Status) (string, error) {
+		data, err := json.Marshal(st)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	}
+	srv.Handle("UPDATE-STATUS", func(string) (string, error) {
+		return updateJSON(updateMgr.Status())
+	})
+	srv.Handle("UPDATE-CHECK", func(arg string) (string, error) {
+		mode := strings.ToLower(strings.TrimSpace(arg))
+		manual := mode == "manual" || mode == "now" || mode == "true" || mode == "1"
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		// Errors live in LastError/Limitation inside the status snapshot so the
+		// GUI can render them without losing cached offer metadata.
+		st, _ := updateMgr.Check(ctx, manual)
+		return updateJSON(st)
+	})
+	srv.Handle("UPDATE-INSTALL", func(arg string) (string, error) {
+		var req struct {
+			Version string `json:"version"`
+			Token   string `json:"token"`
+		}
+		dec := json.NewDecoder(strings.NewReader(arg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			return "", fmt.Errorf("bad update install request: %w", err)
+		}
+		// "auto" is never accepted from the control socket; only the daemon's
+		// own AutoTick can request an unattended install after the opt-in
+		// policy check.
+		st, err := updateMgr.StartInstall(context.Background(), updater.InstallRequest{
+			Version: req.Version, Token: req.Token,
+		})
+		if err != nil {
+			return "", err
+		}
+		return updateJSON(st)
+	})
+	srv.Handle("UPDATE-CANCEL", func(string) (string, error) {
+		st, err := updateMgr.CancelInstall()
+		if err != nil {
+			return "", err
+		}
+		return updateJSON(st)
+	})
+	srv.Handle("UPDATE-CONFIGURE", func(arg string) (string, error) {
+		var cfg updater.AutoSettings
+		dec := json.NewDecoder(strings.NewReader(arg))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&cfg); err != nil {
+			return "", fmt.Errorf("bad update auto-install config: %w", err)
+		}
+		st, err := updateMgr.ConfigureAuto(cfg)
+		if err != nil {
+			return "", err
+		}
+		return updateJSON(st)
+	})
+	srv.Handle("UPDATE-LATER", func(arg string) (string, error) {
+		st, err := updateMgr.Later(strings.TrimSpace(arg))
+		if err != nil {
+			return "", err
+		}
+		return updateJSON(st)
+	})
+	srv.Handle("UPDATE-SKIP", func(arg string) (string, error) {
+		st, err := updateMgr.Skip(strings.TrimSpace(arg))
+		if err != nil {
+			return "", err
+		}
+		return updateJSON(st)
+	})
 }
 
 // parsePID parses a decimal PID argument from a control command.
@@ -1200,9 +1285,14 @@ func main() {
 	}
 
 	// Control readiness is mandatory before starting any managed cores.
+	updOpts := updater.ProductionOptions(version, configDir, realUID, realGID)
+	// Report the mode that is actually running so a confirmed upgrade can restore
+	// it after the LaunchDaemon replaces this process (even when autostart is off).
+	updOpts.ActiveMode = func() string { return activeModeLabel(executor) }
+	updateMgr := updater.NewManager(updOpts)
 	sockPath := control.SocketPath(configDir)
 	srv := control.NewServer(sockPath)
-	registerControl(srv, executor, cancelRun, startedAt)
+	registerControl(srv, executor, cancelRun, startedAt, updateMgr)
 	if err := srv.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: control socket:", err)
 		os.Exit(1)
@@ -1230,11 +1320,14 @@ func main() {
 
 	go mon.Run(ctx, ticker.C, events)
 	go executor.Loop(ctx, monOut)
+	// Startup + daily stable-release checks and the opt-in unattended install
+	// loop. Disabled safely until a versioned macOS release build is running.
+	go updateMgr.RunBackground(ctx)
 
 	// Reaching here always means --headless is set: the daemon child always
 	// passes it (internal/daemon.BuildArgs), and the bare/no-flag case already
 	// returned above via printBareStatus.
-	if err := runHeadless(ctx, executor, notes, initialLink, c); err != nil {
+	if err := runHeadless(ctx, executor, notes, initialLink, c, updateMgr); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -1355,7 +1448,7 @@ func reportModeResult(mode string, socksPort int, err error) {
 // — listening on the control socket for KEYS-ADD/MODE/SETTINGS-SET — rather
 // than exiting, which combined with the LaunchDaemon's KeepAlive is what
 // produced the restart loop this replaces.
-func runHeadless(ctx context.Context, executor *app.Executor, notes <-chan any, link string, c *cli) error {
+func runHeadless(ctx context.Context, executor *app.Executor, notes <-chan any, link string, c *cli, updateMgr *updater.Manager) error {
 	switch {
 	case link != "":
 		if err := executor.LoadLink(ctx, link); err != nil {

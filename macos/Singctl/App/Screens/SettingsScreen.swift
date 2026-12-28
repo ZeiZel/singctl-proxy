@@ -8,6 +8,7 @@ import AppKit
 struct SettingsScreen: View {
     @Environment(\.backend) private var backend
     @Environment(\.navigationModel) private var navigation
+    @Environment(\.updateController) private var updates
     @ObservedObject private var prefs = AppPreferences.shared
 
     @State private var isLoading = true
@@ -72,6 +73,7 @@ struct SettingsScreen: View {
                         #if !APPSTORE
                         sysProxyCard
                         #endif
+                        updatesCard
                         maintenanceCard
                         aboutCard
                     }
@@ -329,6 +331,16 @@ struct SettingsScreen: View {
         }
     }
     #endif
+
+    /// The signed-updater card. Rendered only when a controller is injected
+    /// (the shipping app injects one; isolated fixtures omit it, so the card
+    /// simply disappears rather than presenting dead controls).
+    @ViewBuilder
+    private var updatesCard: some View {
+        if let updates {
+            UpdateSettingsSection(controller: updates)
+        }
+    }
 
     private var maintenanceCard: some View {
         Card(title: "Maintenance") {

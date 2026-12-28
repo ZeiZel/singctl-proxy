@@ -97,3 +97,17 @@ extension EnvironmentValues {
         set { self[BackendKey.self] = newValue }
     }
 }
+
+private struct UpdateControllerKey: EnvironmentKey {
+    static let defaultValue: UpdateController? = nil
+}
+
+extension EnvironmentValues {
+    /// The app-wide signed-updater coordinator (App/Core/UpdateController).
+    /// `nil` in fixtures/previews that don't inject one; the updater UI then
+    /// disables itself instead of trapping or calling the daemon.
+    var updateController: UpdateController? {
+        get { self[UpdateControllerKey.self] }
+        set { self[UpdateControllerKey.self] = newValue }
+    }
+}

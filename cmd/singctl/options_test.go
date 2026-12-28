@@ -203,7 +203,8 @@ func TestControlDeadline_FastCommandsNeverGetTheLongOne(t *testing.T) {
 		}
 	}
 	slow := []string{"SUB-LIST", "SUB-ADD", "SUB-REMOVE", "SUB-UPDATE",
-		"SYSPROXY-STATUS", "SYSPROXY-SET", "SYSPROXY-CONFIG", "SYSPROXY-IMPORT"}
+		"SYSPROXY-STATUS", "SYSPROXY-SET", "SYSPROXY-CONFIG", "SYSPROXY-IMPORT",
+		"UPDATE-CHECK"}
 	for _, cmd := range slow {
 		if got := control.DeadlineFor(cmd); got != control.SlowDeadline {
 			t.Errorf("DeadlineFor(%q) = %v, want SlowDeadline (%v)", cmd, got, control.SlowDeadline)

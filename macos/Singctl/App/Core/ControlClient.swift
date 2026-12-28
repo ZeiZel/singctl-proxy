@@ -347,6 +347,46 @@ actor ControlClient {
         _ = try await roundTrip("APP-REMOVE", bundleID.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    // MARK: - App updater (signed macOS pkg)
+
+    func updateStatus() async throws -> UpdateStatus {
+        try decode(await roundTrip("UPDATE-STATUS"))
+    }
+
+    /// Manual checks bypass the daemon's 24h schedule and clear skip/later;
+    /// automatic checks reuse the shared cache and ETag revalidation.
+    func updateCheck(manual: Bool) async throws -> UpdateStatus {
+        try decode(await roundTrip("UPDATE-CHECK", manual ? "manual" : "auto"))
+    }
+
+    /// Only version + opaque consent token are sent; the daemon derives the
+    /// restricted GitHub URL and revalidates hash/signature itself.
+    func updateInstall(version: String, token: String) async throws -> UpdateStatus {
+        struct Payload: Encodable {
+            let version: String
+            let token: String
+        }
+        let data = try JSONEncoder().encode(Payload(version: version, token: token))
+        return try decode(await roundTrip("UPDATE-INSTALL", String(data: data, encoding: .utf8) ?? "{}"))
+    }
+
+    func updateCancel() async throws -> UpdateStatus {
+        try decode(await roundTrip("UPDATE-CANCEL"))
+    }
+
+    func updateConfigure(_ auto: UpdateAutoSettings) async throws -> UpdateStatus {
+        let data = try JSONEncoder().encode(auto)
+        return try decode(await roundTrip("UPDATE-CONFIGURE", String(data: data, encoding: .utf8) ?? "{}"))
+    }
+
+    func updateLater(version: String) async throws -> UpdateStatus {
+        try decode(await roundTrip("UPDATE-LATER", version))
+    }
+
+    func updateSkip(version: String) async throws -> UpdateStatus {
+        try decode(await roundTrip("UPDATE-SKIP", version))
+    }
+
     // MARK: - Decoding helpers
 
     private func decode<T: Decodable>(_ reply: String) throws -> T {
@@ -361,12 +401,16 @@ actor ControlClient {
     }
 
     /// Mirrors Go's control.DeadlineFor: profile/geodata fetch commands get the
-    /// three-minute slow-command budget, everything else the fast 15s budget.
+    /// three-minute slow-command budget, UPDATE-CHECK gets a bounded 60s budget
+    /// for its GitHub metadata request, everything else keeps the interactive
+    /// 15s budget.
     private static func timeout(for verb: String) -> Int32 {
         switch verb.uppercased() {
         case "ROUTING-IMPORT", "ROUTING-REFRESH", "SUB-LIST", "SUB-ADD", "SUB-REMOVE", "SUB-UPDATE",
              "SYSPROXY-STATUS", "SYSPROXY-SET", "SYSPROXY-CONFIG", "SYSPROXY-IMPORT":
             return 180
+        case "UPDATE-CHECK":
+            return 60
         default:
             return 15
         }
@@ -391,6 +435,10 @@ actor ControlClient {
             throw ControlClientError.noDaemon
         }
         let connectTimeout = self.connectTimeout
+        // Verb-specific I/O budget: the routing slow commands keep their
+        // three-minute allowance and UPDATE-CHECK performs a bounded GitHub
+        // metadata request (60s); everything else stays on the interactive
+        // 15s bound. Both policies live in Self.timeout(for:).
         let ioTimeout = Self.timeout(for: verb)
         var raw: String
         do {
