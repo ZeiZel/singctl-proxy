@@ -47,6 +47,7 @@ import (
 	"singctl/internal/profile"
 	"singctl/internal/protocol/all"
 	"singctl/internal/remote"
+	"singctl/internal/routing"
 	"singctl/internal/runtime"
 	"singctl/internal/singbox"
 	"singctl/internal/sub"
@@ -312,6 +313,37 @@ func runControlCommand(c *cli) int {
 		return 1
 	}
 	switch {
+	case c.ctl.routingImport != "":
+		reply, err := control.Request(inst.ControlSocket, "ROUTING-IMPORT", strings.TrimSpace(c.ctl.routingImport))
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: routing-import:", err)
+			return 1
+		}
+		fmt.Printf("singctl: routing profile enabled (%s)\n", reply)
+		printRoutingStatus(inst.ControlSocket)
+		return 0
+	case c.ctl.routingStatus:
+		return printRoutingStatus(inst.ControlSocket)
+	case c.ctl.routingRefresh:
+		reply, err := control.Request(inst.ControlSocket, "ROUTING-REFRESH", "")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: routing-refresh:", err)
+			// A failed refresh keeps the last good snapshot active; still show
+			// its status so the operator sees freshness and LastError.
+			printRoutingStatus(inst.ControlSocket)
+			return 1
+		}
+		fmt.Printf("singctl: routing profile refreshed (%s)\n", reply)
+		printRoutingStatus(inst.ControlSocket)
+		return 0
+	case c.ctl.routingRemove:
+		reply, err := control.Request(inst.ControlSocket, "ROUTING-REMOVE", "")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "error: routing-remove:", err)
+			return 1
+		}
+		fmt.Printf("singctl: routing profile removed (%s)\n", reply)
+		return 0
 	case c.ctl.stop:
 		if !confirm(fmt.Sprintf("Stop singctl (PID %d)?", inst.PID),
 			"The proxy will stop working.", c.root.yes) {
@@ -359,6 +391,24 @@ func runControlCommand(c *cli) int {
 		}
 		return 0
 	}
+}
+
+// printRoutingStatus sends ROUTING-STATUS to the daemon and pretty-prints the
+// JSON reply so `singctl --routing-status` is easy to inspect in scripts.
+func printRoutingStatus(socketPath string) int {
+	reply, err := control.Request(socketPath, "ROUTING-STATUS", "")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error: routing-status:", err)
+		return 1
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(reply), &decoded); err != nil {
+		fmt.Fprintln(os.Stderr, "error: bad ROUTING-STATUS reply:", err)
+		return 1
+	}
+	pretty, _ := json.MarshalIndent(decoded, "", "  ")
+	fmt.Println(string(pretty))
+	return 0
 }
 
 // tailFile follows a file (like `tail -f`), printing new lines to stdout until
@@ -572,6 +622,29 @@ func registerControl(srv *control.Server, executor *app.Executor, stop func(), s
 			return "", err
 		}
 		return strconv.Itoa(changed), nil
+	})
+	// ROUTING-*: imported Happ routing profile (preset / HTTPS / happ://).
+	// Import and refresh fetch profile + custom geodata over bounded public
+	// HTTPS; failures retain the last good snapshot.
+	srv.Handle("ROUTING-STATUS", func(string) (string, error) {
+		data, err := json.Marshal(executor.RoutingStatus())
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	})
+	srv.Handle("ROUTING-IMPORT", func(arg string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		return "OK", executor.ImportRouting(ctx, strings.TrimSpace(arg))
+	})
+	srv.Handle("ROUTING-REFRESH", func(string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		return "OK", executor.RefreshRouting(ctx)
+	})
+	srv.Handle("ROUTING-REMOVE", func(string) (string, error) {
+		return "OK", executor.RemoveRouting(context.Background())
 	})
 	srv.Handle("CONSOLE-POLL", func(arg string) (string, error) {
 		since, _ := strconv.Atoi(strings.TrimSpace(arg))
@@ -819,7 +892,7 @@ func main() {
 	}
 
 	// Control commands target an already-running instance and need no root.
-	if c.ctl.attach || c.ctl.stop || c.ctl.status {
+	if c.ctl.attach || c.ctl.stop || c.ctl.status || c.ctl.hasRoutingAction() {
 		os.Exit(runControlCommand(c))
 	}
 
@@ -993,6 +1066,23 @@ func main() {
 			executor.SetVPNFailClosedSaver(store.SaveVPNFailClosed)
 		}
 
+		// Persisted firewall rules (F6 item 5): rendered into the generated
+		// proxy config's route rules on every load/reload (see
+		// app.firewallConfigBuilder), same "load the cache now, no network/mode
+		// work yet" discipline as the subscription restore right below.
+		executor.SetFirewallSaver(store.SaveFirewallRules)
+		if rules, err := store.LoadFirewallRules(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
+		} else {
+			executor.RestoreFirewallRules(rules)
+		}
+
+		// Persisted Happ routing profile (source + last good snapshot). Restore
+		// before system-proxy restoration and before any proxy manager/config
+		// is built so the first generated config and PAC overlay use it.
+		// Corrupt state/snapshot is a warning, never a fatal startup error.
+		restorePersistedRouting(executor, store)
+
 		// Persisted system-proxy (PAC) config (F1b in docs/v2-spec.md): without
 		// this, a daemon restart leaves macOS pointed at a PAC URL from the
 		// previous run (dead now that pac_port defaults to an OS-assigned
@@ -1008,17 +1098,6 @@ func main() {
 			if err := executor.RestoreSysProxyConfig(data); err != nil {
 				fmt.Fprintln(os.Stderr, "warning: restore system-proxy config:", err)
 			}
-		}
-
-		// Persisted firewall rules (F6 item 5): rendered into the generated
-		// proxy config's route rules on every load/reload (see
-		// app.firewallConfigBuilder), same "load the cache now, no network/mode
-		// work yet" discipline as the subscription restore right below.
-		executor.SetFirewallSaver(store.SaveFirewallRules)
-		if rules, err := store.LoadFirewallRules(); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: %v\n", err)
-		} else {
-			executor.RestoreFirewallRules(rules)
 		}
 
 		// Subscriptions. The cached server lists are restored WITHOUT fetching so
@@ -1161,6 +1240,30 @@ func main() {
 	}
 }
 
+// restorePersistedRouting restores the durable Happ routing profile into the
+// executor before sysproxy restoration and before the first proxy config is
+// built. A corrupt state/snapshot is only a warning (routing stays inactive).
+func restorePersistedRouting(executor *app.Executor, store *profile.Store) {
+	if executor == nil || store == nil {
+		return
+	}
+	executor.SetRoutingDeps(routing.NewHTTPFetcher(), store)
+	state, err := store.LoadRoutingState()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning: load persisted routing state:", err)
+		return
+	}
+	if state == nil {
+		return
+	}
+	snap, err := store.LoadRoutingSnapshot(state.SnapshotID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warning: load persisted routing snapshot:", err)
+		return
+	}
+	executor.RestoreRouting(state, snap)
+}
+
 // bootstrapSubscriptions registers/fetches startup --sub URLs before the
 // persisted profile is loaded and before profile/pin persistence hooks are
 // installed. A fetch failure is a warning, not fatal: manual keys or cached
@@ -1285,6 +1388,7 @@ func runHeadless(ctx context.Context, executor *app.Executor, notes <-chan any, 
 		fmt.Println("singctl: starting in off mode (autostart is off) — enable proxy/vpn via the GUI, --attach, or MODE")
 	}
 	executor.StartSubscriptionRefresher(ctx)
+	executor.StartRoutingRefresher(ctx)
 
 	// Route requested PIDs and/or launch a proxied command (best-effort; errors
 	// are reported but do not abort the running proxy).

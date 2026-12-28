@@ -228,6 +228,24 @@ final class DaemonBackend: Backend {
         return try await control.subUpdate()
     }
 
+    // MARK: - Happ routing profile
+
+    func routingStatus() async throws -> RoutingStatus {
+        try await control.routingStatus()
+    }
+
+    func routingImport(_ source: String) async throws {
+        try await control.routingImport(source)
+    }
+
+    func routingRefresh() async throws {
+        try await control.routingRefresh()
+    }
+
+    func routingRemove() async throws {
+        try await control.routingRemove()
+    }
+
     // MARK: - Settings
 
     func settingsGet() async throws -> Settings {

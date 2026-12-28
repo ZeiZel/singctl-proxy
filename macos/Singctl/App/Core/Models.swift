@@ -327,6 +327,184 @@ struct SysProxySetRequest: Codable, Equatable {
     var mode: String
 }
 
+// MARK: - Happ routing profile (internal/app/routing.go)
+
+/// Authoritative route compilation counts (ROUTING-STATUS `summary`).
+struct RoutingSummary: Codable, Equatable {
+    var directSites: Int
+    var proxySites: Int
+    var blockSites: Int
+    var directIP: Int
+    var proxyIP: Int
+    var blockIP: Int
+    var geositeGroups: Int
+    var geoIPGroups: Int
+    var ruleSets: Int
+    var directDomains: Int
+    var proxyDomains: Int
+    var blockDomains: Int
+    var directCIDRs: Int
+    var proxyCIDRs: Int
+    var blockCIDRs: Int
+    var dnsHosts: Int
+    var pacOverrides: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case directSites = "direct_sites"
+        case proxySites = "proxy_sites"
+        case blockSites = "block_sites"
+        case directIP = "direct_ip"
+        case proxyIP = "proxy_ip"
+        case blockIP = "block_ip"
+        case geositeGroups = "geosite_groups"
+        case geoIPGroups = "geoip_groups"
+        case ruleSets = "rule_sets"
+        case directDomains = "direct_domains"
+        case proxyDomains = "proxy_domains"
+        case blockDomains = "block_domains"
+        case directCIDRs = "direct_cidrs"
+        case proxyCIDRs = "proxy_cidrs"
+        case blockCIDRs = "block_cidrs"
+        case dnsHosts = "dns_hosts"
+        case pacOverrides = "pac_overrides"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        directSites = try c.decodeIfPresent(Int.self, forKey: .directSites) ?? 0
+        proxySites = try c.decodeIfPresent(Int.self, forKey: .proxySites) ?? 0
+        blockSites = try c.decodeIfPresent(Int.self, forKey: .blockSites) ?? 0
+        directIP = try c.decodeIfPresent(Int.self, forKey: .directIP) ?? 0
+        proxyIP = try c.decodeIfPresent(Int.self, forKey: .proxyIP) ?? 0
+        blockIP = try c.decodeIfPresent(Int.self, forKey: .blockIP) ?? 0
+        geositeGroups = try c.decodeIfPresent(Int.self, forKey: .geositeGroups) ?? 0
+        geoIPGroups = try c.decodeIfPresent(Int.self, forKey: .geoIPGroups) ?? 0
+        ruleSets = try c.decodeIfPresent(Int.self, forKey: .ruleSets) ?? 0
+        directDomains = try c.decodeIfPresent(Int.self, forKey: .directDomains) ?? 0
+        proxyDomains = try c.decodeIfPresent(Int.self, forKey: .proxyDomains) ?? 0
+        blockDomains = try c.decodeIfPresent(Int.self, forKey: .blockDomains) ?? 0
+        directCIDRs = try c.decodeIfPresent(Int.self, forKey: .directCIDRs) ?? 0
+        proxyCIDRs = try c.decodeIfPresent(Int.self, forKey: .proxyCIDRs) ?? 0
+        blockCIDRs = try c.decodeIfPresent(Int.self, forKey: .blockCIDRs) ?? 0
+        dnsHosts = try c.decodeIfPresent(Int.self, forKey: .dnsHosts) ?? 0
+        pacOverrides = try c.decodeIfPresent(Int.self, forKey: .pacOverrides) ?? 0
+    }
+
+    init(
+        directSites: Int = 0, proxySites: Int = 0, blockSites: Int = 0,
+        directIP: Int = 0, proxyIP: Int = 0, blockIP: Int = 0,
+        geositeGroups: Int = 0, geoIPGroups: Int = 0, ruleSets: Int = 0,
+        directDomains: Int = 0, proxyDomains: Int = 0, blockDomains: Int = 0,
+        directCIDRs: Int = 0, proxyCIDRs: Int = 0, blockCIDRs: Int = 0,
+        dnsHosts: Int = 0, pacOverrides: Int = 0
+    ) {
+        self.directSites = directSites
+        self.proxySites = proxySites
+        self.blockSites = blockSites
+        self.directIP = directIP
+        self.proxyIP = proxyIP
+        self.blockIP = blockIP
+        self.geositeGroups = geositeGroups
+        self.geoIPGroups = geoIPGroups
+        self.ruleSets = ruleSets
+        self.directDomains = directDomains
+        self.proxyDomains = proxyDomains
+        self.blockDomains = blockDomains
+        self.directCIDRs = directCIDRs
+        self.proxyCIDRs = proxyCIDRs
+        self.blockCIDRs = blockCIDRs
+        self.dnsHosts = dnsHosts
+        self.pacOverrides = pacOverrides
+    }
+
+    static let empty = RoutingSummary()
+}
+
+/// ROUTING-STATUS reply: active Happ routing profile, source, last-good
+/// snapshot id, freshness and last error. Mirrors app.RoutingStatus (snake_case
+/// wire keys; Go timestamps are RFC3339 strings parsed via WireTime).
+struct RoutingStatus: Codable, Equatable {
+    var active: Bool
+    var name: String
+    var sourceKind: String
+    var source: String
+    var snapshotID: String
+    var addedAtRaw: String
+    var lastAttemptRaw: String
+    var lastSuccessRaw: String
+    var lastError: String
+    var nextRefreshRaw: String
+    var fresh: Bool
+    var domainStrategy: String
+    var routeOrder: String
+    var defaultOutbound: String
+    var summary: RoutingSummary
+
+    private enum CodingKeys: String, CodingKey {
+        case active, name, source, fresh, summary
+        case sourceKind = "source_kind"
+        case snapshotID = "snapshot_id"
+        case addedAtRaw = "added_at"
+        case lastAttemptRaw = "last_attempt"
+        case lastSuccessRaw = "last_success"
+        case lastError = "last_error"
+        case nextRefreshRaw = "next_refresh"
+        case domainStrategy = "domain_strategy"
+        case routeOrder = "route_order"
+        case defaultOutbound = "default_outbound"
+    }
+
+    init(
+        active: Bool = false, name: String = "", sourceKind: String = "", source: String = "",
+        snapshotID: String = "", addedAtRaw: String = "", lastAttemptRaw: String = "",
+        lastSuccessRaw: String = "", lastError: String = "", nextRefreshRaw: String = "",
+        fresh: Bool = false, domainStrategy: String = "", routeOrder: String = "",
+        defaultOutbound: String = "", summary: RoutingSummary = .empty
+    ) {
+        self.active = active
+        self.name = name
+        self.sourceKind = sourceKind
+        self.source = source
+        self.snapshotID = snapshotID
+        self.addedAtRaw = addedAtRaw
+        self.lastAttemptRaw = lastAttemptRaw
+        self.lastSuccessRaw = lastSuccessRaw
+        self.lastError = lastError
+        self.nextRefreshRaw = nextRefreshRaw
+        self.fresh = fresh
+        self.domainStrategy = domainStrategy
+        self.routeOrder = routeOrder
+        self.defaultOutbound = defaultOutbound
+        self.summary = summary
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind) ?? ""
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        snapshotID = try c.decodeIfPresent(String.self, forKey: .snapshotID) ?? ""
+        addedAtRaw = try c.decodeIfPresent(String.self, forKey: .addedAtRaw) ?? ""
+        lastAttemptRaw = try c.decodeIfPresent(String.self, forKey: .lastAttemptRaw) ?? ""
+        lastSuccessRaw = try c.decodeIfPresent(String.self, forKey: .lastSuccessRaw) ?? ""
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError) ?? ""
+        nextRefreshRaw = try c.decodeIfPresent(String.self, forKey: .nextRefreshRaw) ?? ""
+        fresh = try c.decodeIfPresent(Bool.self, forKey: .fresh) ?? false
+        domainStrategy = try c.decodeIfPresent(String.self, forKey: .domainStrategy) ?? ""
+        routeOrder = try c.decodeIfPresent(String.self, forKey: .routeOrder) ?? ""
+        defaultOutbound = try c.decodeIfPresent(String.self, forKey: .defaultOutbound) ?? ""
+        summary = try c.decodeIfPresent(RoutingSummary.self, forKey: .summary) ?? .empty
+    }
+
+    static let empty = RoutingStatus()
+
+    var addedAt: Date? { WireTime.parse(addedAtRaw) }
+    var lastAttempt: Date? { WireTime.parse(lastAttemptRaw) }
+    var lastSuccess: Date? { WireTime.parse(lastSuccessRaw) }
+    var nextRefresh: Date? { WireTime.parse(nextRefreshRaw) }
+}
+
 // MARK: - Local (non-daemon) models
 
 /// A locally-scanned installed application (see InstalledApps.swift), distinct

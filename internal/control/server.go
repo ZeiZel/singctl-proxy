@@ -45,6 +45,8 @@ var slowCommands = map[string]bool{
 	"SUB-ADD":         true,
 	"SUB-REMOVE":      true,
 	"SUB-UPDATE":      true,
+	"ROUTING-IMPORT":  true,
+	"ROUTING-REFRESH": true,
 	"SYSPROXY-STATUS": true,
 	"SYSPROXY-SET":    true,
 	"SYSPROXY-CONFIG": true,

@@ -12,6 +12,10 @@ import (
 // closes and atomically renames it over name. The target is never followed if
 // it is a symlink; the rename replaces the symlink entry itself. Temp files
 // are always removed on failure.
+func (OSFS) Rename(oldpath, newpath string) error       { return os.Rename(oldpath, newpath) }
+func (OSFS) RemoveAll(path string) error                { return os.RemoveAll(path) }
+func (OSFS) ReadDir(name string) ([]os.DirEntry, error) { return os.ReadDir(name) }
+
 func (OSFS) WriteFileAtomic(name string, data []byte, perm os.FileMode, uid, gid int) (err error) {
 	dir := filepath.Dir(name)
 	f, err := os.CreateTemp(dir, ".proxy-pin-*")

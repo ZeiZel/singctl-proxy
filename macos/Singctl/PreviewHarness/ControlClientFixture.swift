@@ -80,6 +80,15 @@ struct ControlClientFixture {
         precondition(legacyStatus.mode == "include" && legacyStatus.savedMode == "include")
         precondition(legacyStatus.desiredMode == "include" && !legacyStatus.isDeferredActivation)
 
+        let routing = try JSONDecoder().decode(RoutingStatus.self, from: Data(
+            #"{"active":true,"name":"RoscomVPN","source_kind":"preset","source":"https://example.test/DEFAULT.JSON","snapshot_id":"snap-20261228t120000z-abcdef","added_at":"2026-12-28T12:00:00Z","last_attempt":"2026-12-28T12:00:00Z","last_success":"2026-12-28T12:00:00Z","last_error":"","next_refresh":"2026-12-29T12:00:00Z","fresh":true,"domain_strategy":"IPIfNonMatch","route_order":"block-proxy-direct","default_outbound":"proxy","summary":{"geosite_groups":20,"geoip_groups":2,"rule_sets":22,"dns_hosts":2,"pac_overrides":2029}}"#.utf8))
+        precondition(routing.active && routing.fresh && routing.name == "RoscomVPN")
+        precondition(routing.summary.ruleSets == 22 && routing.summary.pacOverrides == 2029 && routing.summary.dnsHosts == 2)
+        precondition(routing.lastSuccess != nil && routing.nextRefresh != nil)
+        let inactiveRouting = try JSONDecoder().decode(RoutingStatus.self, from: Data(
+            #"{"active":false,"fresh":false,"summary":{}}"#.utf8))
+        precondition(!inactiveRouting.active && !inactiveRouting.fresh && inactiveRouting.summary == .empty)
+
         print("ControlClient fixture passed")
     }
 }

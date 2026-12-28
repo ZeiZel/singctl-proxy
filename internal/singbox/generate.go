@@ -7,6 +7,7 @@ import (
 
 	"singctl/internal/firewall"
 	"singctl/internal/protocol"
+	"singctl/internal/routing"
 )
 
 // Fixed policy/server constants mirroring the existing config.json semantics.
@@ -126,6 +127,9 @@ type ProxyOpts struct {
 	// existing golden file byte-identical (docs/v2-spec.md F6's byte-fidelity
 	// requirement).
 	Firewall []firewall.Rule
+	// Routing is the compiled active Happ routing profile (nil = no routing
+	// profile; generated configs are byte-identical to the historical shape).
+	Routing *routing.Compiled
 }
 
 // firewallRouteRules translates persisted firewall rules into sing-box route
@@ -350,6 +354,13 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 	// Firewall (F6 item 5): an empty rule set contributes nothing (nil, nil),
 	// which is what keeps every existing golden byte-identical.
 	fwOutbounds, fwRules := firewallRouteRules(opts.Firewall)
+	plan, err := planRouting(opts.Routing, proxyTag)
+	if err != nil {
+		return Config{}, err
+	}
+	if plan.hasBlock && len(fwOutbounds) == 0 {
+		fwOutbounds = append(fwOutbounds, BlockOutbound{Type: "block", Tag: blockTag})
+	}
 	outbounds = append(outbounds, fwOutbounds...)
 
 	// Bootstrap DNS: resolve bootHosts via DoH 1.1.1.1 over "direct" so the
@@ -359,6 +370,11 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 		{Type: "https", Tag: proxyDNSTag, Server: "1.1.1.1", Detour: proxyTag},
 		{Type: "local", Tag: localDNSTag},
 	}
+	if hostsServer, hostsRule := routingDNSHosts(opts.Routing); hostsServer != nil {
+		dnsServers = append(dnsServers, *hostsServer)
+		dnsRules = append(dnsRules, *hostsRule)
+	}
+	bootHosts = filterPinnedBootHosts(bootHosts, opts.Routing)
 	if hosts := dedupeHosts(bootHosts); len(hosts) > 0 {
 		// No detour: sing-box dials a detour-less DNS server directly (the default
 		// dial IS direct), which is exactly what we want — resolve the server/
@@ -370,15 +386,29 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 		dnsRules = append(dnsRules, DNSRule{Domain: hosts, Server: bootDNSTag})
 	}
 
-	rules := make([]RouteRule, 0, 3+len(fwRules))
+	rules := make([]RouteRule, 0, 5+len(fwRules)+len(plan.domainRules)+len(plan.ipRules))
 	rules = append(rules, RouteRule{Action: "sniff", Timeout: "3s"})
 	// Firewall rules take priority over the default private-IP/ru-domain
 	// routing below: a block must win even for a .ru domain or a LAN address.
 	rules = append(rules, fwRules...)
-	rules = append(rules,
-		RouteRule{IPIsPrivate: true, Outbound: directTag},
-		RouteRule{DomainRegex: ruDomainRegex, Outbound: directTag},
-	)
+	if opts.Routing != nil {
+		// DnsHosts pins run after firewall and before profile domain rules.
+		rules = append(rules, plan.pinnedRules...)
+		// Happ block-proxy-direct over domain first, then (IPIfNonMatch)
+		// resolve remaining domains and evaluate block-proxy-direct over IP.
+		rules = append(rules, plan.domainRules...)
+		rules = append(rules, RouteRule{DomainRegex: ruDomainRegex, Outbound: directTag})
+		if plan.hasIP {
+			rules = append(rules, RouteRule{Action: "resolve"})
+			rules = append(rules, plan.ipRules...)
+		}
+		rules = append(rules, RouteRule{IPIsPrivate: true, Outbound: directTag})
+	} else {
+		rules = append(rules,
+			RouteRule{IPIsPrivate: true, Outbound: directTag},
+			RouteRule{DomainRegex: ruDomainRegex, Outbound: directTag},
+		)
+	}
 
 	var experimental *Experimental
 	if opts.ClashAPI != nil {
@@ -404,6 +434,7 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 		Route: &Route{
 			DefaultInterface:      opts.PhysIface,
 			Rules:                 rules,
+			RuleSet:               plan.ruleSets,
 			Final:                 proxyTag,
 			DefaultDomainResolver: localDNSTag,
 		},
@@ -434,15 +465,30 @@ func GenerateProxyConfigOpts(reg *protocol.Registry, profiles []protocol.Profile
 //     traffic to it can never loop back through our own bind even if the
 //     proxy's bind were ineffective (R1).
 func GenerateForwarderConfigSet(reg *protocol.Registry, profiles []protocol.Profile, ports Ports) (Config, error) {
+	return GenerateForwarderConfigOpts(reg, profiles, ForwarderOpts{Ports: ports})
+}
+
+// ForwarderOpts configures the VPN TUN forwarder. Routing is the compiled
+// active Happ routing profile (nil keeps the historical config unchanged).
+type ForwarderOpts struct {
+	Ports    Ports
+	Routing  *routing.Compiled
+	Firewall []firewall.Rule
+}
+
+// GenerateForwarderConfigOpts is GenerateForwarderConfigSet with the active
+// routing profile and firewall applied inside the TUN instance as well as the
+// persistent proxy instance.
+func GenerateForwarderConfigOpts(reg *protocol.Registry, profiles []protocol.Profile, opts ForwarderOpts) (Config, error) {
 	if len(profiles) == 0 {
 		return Config{}, fmt.Errorf("singbox: at least one profile is required")
 	}
-	ports = ports.withDefaults()
-	rules := []RouteRule{
-		{Action: "sniff", Timeout: "3s"},
-		{Inbound: []string{tunTag}, Protocol: "dns", Action: "hijack-dns"},
-		{IPIsPrivate: true, Outbound: directTag},
+	ports := opts.Ports.withDefaults()
+	plan, err := planRouting(opts.Routing, socksOutTag)
+	if err != nil {
+		return Config{}, err
 	}
+	var loopGuards []RouteRule
 	for _, p := range profiles {
 		hosts, err := profileHosts(reg, p)
 		if err != nil {
@@ -457,16 +503,68 @@ func GenerateForwarderConfigSet(reg *protocol.Registry, profiles []protocol.Prof
 			if ip.To4() == nil {
 				cidr = h + "/128"
 			}
-			rules = append(rules, RouteRule{IPCIDR: []string{cidr}, Outbound: directTag})
+			loopGuards = append(loopGuards, RouteRule{IPCIDR: []string{cidr}, Outbound: directTag})
 		}
 	}
 
+	var rules []RouteRule
+	rules = append(rules,
+		RouteRule{Action: "sniff", Timeout: "3s"},
+		RouteRule{Inbound: []string{tunTag}, Protocol: "dns", Action: "hijack-dns"},
+	)
+	fwOutbounds, fwRules := firewallRouteRules(opts.Firewall)
+	if opts.Routing == nil {
+		if len(fwRules) > 0 {
+			// Firewall must win over the local private-IP shortcut; loop guards
+			// stay ahead so upstream server traffic can never re-enter the TUN.
+			rules = append(rules, loopGuards...)
+			rules = append(rules, fwRules...)
+			rules = append(rules, RouteRule{IPIsPrivate: true, Outbound: directTag})
+		} else {
+			// Historical byte-identical order when no firewall/routing is set.
+			rules = append(rules, RouteRule{IPIsPrivate: true, Outbound: directTag})
+			rules = append(rules, loopGuards...)
+		}
+	} else {
+		// Loop-guard literal proxy-server IPs before profile/firewall rules:
+		// traffic to the upstream server must never re-enter the TUN.
+		rules = append(rules, loopGuards...)
+		rules = append(rules, fwRules...)
+		rules = append(rules, plan.pinnedRules...)
+		rules = append(rules, plan.domainRules...)
+		rules = append(rules, RouteRule{DomainRegex: ruDomainRegex, Outbound: directTag})
+		if plan.hasIP {
+			rules = append(rules, RouteRule{Action: "resolve"})
+			rules = append(rules, plan.ipRules...)
+		}
+		rules = append(rules, RouteRule{IPIsPrivate: true, Outbound: directTag})
+	}
+
+	var outbounds []any
+	outbounds = append(outbounds,
+		SocksOutbound{Type: "socks", Tag: socksOutTag, Server: listenAddr, ServerPort: ports.Socks},
+		DirectOutbound{Type: "direct", Tag: directTag},
+	)
+	hasBlockOutbound := false
+	if len(fwOutbounds) > 0 {
+		outbounds = append(outbounds, fwOutbounds...)
+		hasBlockOutbound = true
+	}
+	if opts.Routing != nil && plan.hasBlock && !hasBlockOutbound {
+		outbounds = append(outbounds, BlockOutbound{Type: "block", Tag: blockTag})
+	}
+
+	dnsServers := []DNSServer{{Type: "https", Tag: fwdDNSTag, Server: "1.1.1.1", Detour: socksOutTag}}
+	var dnsRules []DNSRule
+	if hostsServer, hostsRule := routingDNSHosts(opts.Routing); hostsServer != nil {
+		dnsServers = append(dnsServers, *hostsServer)
+		dnsRules = append(dnsRules, *hostsRule)
+	}
 	cfg := Config{
 		Log: ptrLog(),
 		DNS: &DNS{
-			Servers: []DNSServer{
-				{Type: "https", Tag: fwdDNSTag, Server: "1.1.1.1", Detour: socksOutTag},
-			},
+			Servers:  dnsServers,
+			Rules:    dnsRules,
 			Final:    fwdDNSTag,
 			Strategy: "ipv4_only",
 		},
@@ -480,13 +578,11 @@ func GenerateForwarderConfigSet(reg *protocol.Registry, profiles []protocol.Prof
 				Stack:       "system",
 			},
 		},
-		Outbounds: []any{
-			SocksOutbound{Type: "socks", Tag: socksOutTag, Server: listenAddr, ServerPort: ports.Socks},
-			DirectOutbound{Type: "direct", Tag: directTag},
-		},
+		Outbounds: outbounds,
 		Route: &Route{
 			AutoDetectInterface: true,
 			Rules:               rules,
+			RuleSet:             plan.ruleSets,
 			Final:               socksOutTag,
 		},
 	}

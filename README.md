@@ -146,6 +146,27 @@ Keys: добавить, обновить все, удалить, посмотр�
 singctl (`internal/xhttp` + `internal/singboxext`). Ограничения и покрытие
 тестами — в [PLAN.md](PLAN.md) §7.
 
+## Маршрутизация Happ (профиль RoscomVPN)
+
+В 1.17.3 добавлен импорт Happ-совместимых routing-профилей (пресет
+`hydraponique/roscomvpn-routing` `HAPP/DEFAULT.JSON`, похожие HTTPS-профили и
+`happ://routing/onadd/<base64>`). Профиль применяется и к прокси, и к VPN/TUN:
+все группы block/proxy/direct, кастомные `geosite.dat`/`geoip.dat`, DNS-пины,
+`IPIfNonMatch` и default proxy, с сохранением локального firewall и ru/private
+правил. PAC получает только доменные overrides (без GeoIP), которые имеют
+приоритет над direct-wildcard; снимки хранятся атомарно и обновляются раз в
+сутки, при ошибке остаётся последний рабочий snapshot.
+
+```sh
+singctl --routing-import preset
+singctl --routing-status
+singctl --routing-refresh
+singctl --routing-remove
+```
+
+Подробности, приоритеты, безопасность загрузки и ограничения:
+[docs/routing.md](docs/routing.md).
+
 ## Best-effort блокировка при потере VPN (macOS)
 
 Опциональная настройка `--vpn-fail-closed` / `VPNFailClosed` (в Developer-ID

@@ -140,6 +140,28 @@ Tell the running instance to shut down. Runs without root.
 .B \-\-status
 Print the running instance's status (PID, mode, start time). Runs without root.
 .TP
+.BI \-\-routing\-import " source"
+Enable a Happ-compatible routing profile in the running daemon. SOURCE is
+.B preset
+for the built-in RoscomVPN DEFAULT.JSON preset, a public
+.B https://
+Happ profile URL, or a
+.B happ://routing/onadd/<base64>
+deep link. Profile and custom geosite.dat/geoip.dat downloads are bounded and
+public-HTTPS only; a failed import keeps the previous snapshot. Runs without root.
+.TP
+.B \-\-routing\-status
+Print the active routing profile, snapshot id, freshness and last error as JSON.
+Runs without root.
+.TP
+.B \-\-routing\-refresh
+Manually refetch the active routing profile and custom geodata. A failed
+refresh retains the last good snapshot. Runs without root.
+.TP
+.B \-\-routing\-remove
+Remove the active routing profile, its durable snapshots and PAC overrides.
+Runs without root.
+.TP
 .BR \-y ", " \-\-yes
 Skip the confirmation prompt for destructive actions
 .RB ( \-\-stop ", " \-\-restart\-pid ).

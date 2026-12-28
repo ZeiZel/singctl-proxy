@@ -62,6 +62,41 @@ var DefaultDirectRules = []string{
 	"*.local",
 }
 
+// PACOverlay carries domain-only routing-profile overrides for PAC generation.
+// Proxy* rules (profile block and proxy domains) force PROXY so the local
+// daemon makes the final decision even under a direct wildcard. Direct* rules
+// (profile direct domains) return DIRECT. IP/GeoIP rules are intentionally
+// absent: they stay in the daemon and never bloat the PAC file.
+type PACOverlay struct {
+	ProxyDomains   []string
+	ProxyExact     []string
+	ProxyKeywords  []string
+	ProxyRegex     []string
+	DirectDomains  []string
+	DirectExact    []string
+	DirectKeywords []string
+	DirectRegex    []string
+}
+
+// Empty reports whether no overlay rule is present.
+func (o PACOverlay) Empty() bool {
+	return len(o.ProxyDomains) == 0 && len(o.ProxyExact) == 0 && len(o.ProxyKeywords) == 0 && len(o.ProxyRegex) == 0 &&
+		len(o.DirectDomains) == 0 && len(o.DirectExact) == 0 && len(o.DirectKeywords) == 0 && len(o.DirectRegex) == 0
+}
+
+func (o PACOverlay) clone() PACOverlay {
+	return PACOverlay{
+		ProxyDomains:   append([]string(nil), o.ProxyDomains...),
+		ProxyExact:     append([]string(nil), o.ProxyExact...),
+		ProxyKeywords:  append([]string(nil), o.ProxyKeywords...),
+		ProxyRegex:     append([]string(nil), o.ProxyRegex...),
+		DirectDomains:  append([]string(nil), o.DirectDomains...),
+		DirectExact:    append([]string(nil), o.DirectExact...),
+		DirectKeywords: append([]string(nil), o.DirectKeywords...),
+		DirectRegex:    append([]string(nil), o.DirectRegex...),
+	}
+}
+
 // Config is the full, serializable description of the system-proxy toggle.
 //
 // The zero value is NOT a safe "off" config to Apply (Service/Host/PACPort
@@ -109,6 +144,10 @@ type Config struct {
 	// Same entry grammar as Proxy. DefaultConfig seeds this with
 	// DefaultDirectRules.
 	Direct []string `yaml:"direct,omitempty" json:"direct,omitempty"`
+	// Overlay is a runtime-only routing-profile overlay (never persisted in
+	// the user's INI/YAML config). Manager stages it from the active routing
+	// snapshot before generating/applying the PAC.
+	Overlay *PACOverlay `yaml:"-" json:"-"`
 }
 
 // DefaultConfig returns the inert ModeOff config with the Makefile's default

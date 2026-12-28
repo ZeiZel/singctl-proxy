@@ -18,8 +18,8 @@ xcodebuild -project Singctl.xcodeproj -scheme SingctlPreview -configuration Debu
 "$DERIVED/Build/Products/Debug/SingctlPreview" --screen dashboard --output "$DERIVED/singctl-dashboard.png"
 ```
 
-`--screen` supports all eight screens: `dashboard`, `proxies`, `sysproxy`
-(`system-proxy`), `connections`, `apps`, `keys`, `logs`, `settings`. Pass
+`--screen` supports all nine screens: `dashboard`, `proxies`, `routing`,
+`sysproxy` (`system-proxy`), `connections`, `apps`, `keys`, `logs`, `settings`. Pass
 `--appearance light` for Light captures or `--width narrow` for the compact
 layout. The default and README hero appearance is Dark; System is the default
 theme preference so `--appearance` stays in control.
@@ -59,7 +59,7 @@ run in the same shell so `DERIVED` still points at the temp build directory):
 - `--theme-checks` checks System/Light/Dark persistence in a disposable suite,
   invalid-value fallback, and that the fixture never writes production
   defaults.
-- `--screen-checks` lays out all eight screens with the capture fixtures and
+- `--screen-checks` lays out all nine screens with the capture fixtures and
   verifies their fixture loads complete without opening a visible window or
   capturing the screen.
 

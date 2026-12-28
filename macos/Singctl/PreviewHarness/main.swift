@@ -1178,6 +1178,7 @@ private struct CaptureOptions {
         case "dashboard": section = .dashboard
         case "proxies": section = .proxies
         case "sysproxy", "sys-proxy", "system-proxy", "sysProxy", "systemproxy": section = .sysProxy
+        case "routing": section = .routing
         #if !APPSTORE
         case "connections": section = .connections
         case "apps": section = .apps
@@ -1330,6 +1331,28 @@ private final class DemoBackend: Backend {
     private var didReadSettings = false
     private var didReadSystemProxy = false
     private var didReadSystemProxyConfig = false
+    private var didReadRouting = false
+    private var currentRoutingStatus = RoutingStatus(
+        active: true,
+        name: "RoscomVPN",
+        sourceKind: "preset",
+        source: "https://raw.githubusercontent.com/hydraponique/roscomvpn-routing/main/HAPP/DEFAULT.JSON",
+        snapshotID: "snap-20261228t120000z-preview",
+        addedAtRaw: "2026-12-28T12:00:00Z",
+        lastAttemptRaw: "2026-12-28T12:00:00Z",
+        lastSuccessRaw: "2026-12-28T12:00:00Z",
+        nextRefreshRaw: "2026-12-29T12:00:00Z",
+        fresh: true,
+        domainStrategy: "IPIfNonMatch",
+        routeOrder: "block-proxy-direct",
+        defaultOutbound: "proxy",
+        summary: RoutingSummary(
+            directSites: 12, proxySites: 5, blockSites: 3, directIP: 2,
+            geositeGroups: 20, geoIPGroups: 2, ruleSets: 22,
+            directDomains: 1029, proxyDomains: 265, blockDomains: 743,
+            directCIDRs: 36641, dnsHosts: 2, pacOverrides: 2029
+        )
+    )
     private(set) var proxyGroupCalls = 0
     private(set) var proxySelectCalls = 0
     private(set) var proxySelectTags: [String] = []
@@ -1569,6 +1592,23 @@ private final class DemoBackend: Backend {
         currentSysProxyStatus.pacURL = mode == "off" ? "" : "http://127.0.0.1:21080/proxy.pac"
     }
     func sysProxyImport(_ text: String) async throws {}
+    func routingStatus() async throws -> RoutingStatus {
+        didReadRouting = true
+        return currentRoutingStatus
+    }
+    func routingImport(_ source: String) async throws {
+        currentRoutingStatus.active = true
+        currentRoutingStatus.source = source
+        currentRoutingStatus.fresh = true
+        currentRoutingStatus.lastError = ""
+    }
+    func routingRefresh() async throws {
+        currentRoutingStatus.fresh = true
+        currentRoutingStatus.lastError = ""
+    }
+    func routingRemove() async throws {
+        currentRoutingStatus = .empty
+    }
     func firewallList() async throws -> [FirewallRule] {
         firewallListCalls += 1
         return firewallRules
@@ -1591,6 +1631,8 @@ private final class DemoBackend: Backend {
             return proxyGroupCalls > 0
         case .sysProxy:
             return didReadSystemProxy && didReadSystemProxyConfig
+        case .routing:
+            return didReadRouting
         #if !APPSTORE
         case .connections:
             return connectionsDetailCalls > 0 && firewallListCalls > 0

@@ -34,6 +34,7 @@ import (
 	"singctl/internal/proclist"
 	"singctl/internal/procproxy"
 	"singctl/internal/protocol"
+	"singctl/internal/routing"
 	"singctl/internal/runtime"
 	"singctl/internal/singbox"
 	"singctl/internal/sub"
@@ -174,6 +175,18 @@ type Executor struct {
 	consoleMu  sync.Mutex
 	consoleLog []ConsoleEntry
 	consoleSeq int
+
+	// Routing profile state (Happ import + polling refresh). routingOpMu
+	// serializes import/refresh/remove network work without blocking config
+	// generation; routingMu guards only the small in-memory pointer snapshot.
+	routingOpMu        sync.Mutex
+	routingMu          sync.Mutex
+	routingState       *routing.State
+	routingCompiled    *routing.Compiled
+	routingProfile     []byte
+	routingFetcher     routing.Fetcher
+	routingPersistence routing.Persistence
+	routingNow         func() time.Time
 }
 
 // consoleRingMax caps the console ring (older lines are dropped).
@@ -812,8 +825,20 @@ type firewallConfigBuilder struct {
 	clashAPI   *singbox.ClashAPI
 	urltest    singbox.URLTestParams
 	firewall   []firewall.Rule
+	routing    *routing.Compiled // fallback when owner is nil; normally read dynamically from owner
 	pinTag     string
 	forceGroup bool
+}
+
+// activeRouting always reads the executor's current compiled routing policy
+// (never a stale snapshot captured when the manager was built). This keeps
+// failed/rolled-back routing transactions and later manager rebuilds aligned
+// with the single source of truth.
+func (b firewallConfigBuilder) activeRouting() *routing.Compiled {
+	if b.owner != nil {
+		return b.owner.routingConfig()
+	}
+	return b.routing
 }
 
 func (b firewallConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
@@ -834,6 +859,7 @@ func (b firewallConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
 		ClashAPI:   b.clashAPI,
 		URLTest:    b.urltest,
 		Firewall:   b.firewall,
+		Routing:    b.activeRouting(),
 		PinTag:     b.pinTag,
 		ForceGroup: b.forceGroup,
 	})
@@ -845,7 +871,11 @@ func (b firewallConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
 }
 
 func (b firewallConfigBuilder) ForwarderConfig() ([]byte, error) {
-	cfg, err := singbox.GenerateForwarderConfigSet(b.registry, b.profiles, b.ports)
+	cfg, err := singbox.GenerateForwarderConfigOpts(b.registry, b.profiles, singbox.ForwarderOpts{
+		Ports:    b.ports,
+		Routing:  b.activeRouting(),
+		Firewall: b.firewall,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1109,7 +1139,9 @@ func (e *Executor) proxyStarted() error {
 	}
 	e.startPoller()
 	e.startWatchdog()
-	return e.sysProxyMgr().Resume()
+	mgr := e.sysProxyMgr()
+	e.stageRoutingOverlay(mgr)
+	return mgr.Resume()
 }
 
 // Stop shuts everything down (back to OFF), keeping the loaded profile so the
@@ -1775,6 +1807,7 @@ func (e *Executor) sysProxyMgr() *sysproxy.Manager {
 	if !e.sysProxyBuilt {
 		e.sysProxy = sysproxy.NewManager(sysproxy.New()).WithPortDiagnostics(sysproxy.NewPortDiagnostics())
 		e.sysProxyBuilt = true
+		e.stageRoutingOverlay(e.sysProxy)
 	}
 	return e.sysProxy
 }
@@ -1841,6 +1874,7 @@ func (e *Executor) SysProxySet(cfg sysproxy.Config) error {
 	if err != nil {
 		return err
 	}
+	e.stageRoutingOverlay(mgr)
 	if err := mgr.Apply(cfg); err != nil {
 		return err
 	}
@@ -1870,6 +1904,7 @@ func (e *Executor) RestoreSysProxyConfig(data []byte) error {
 	if err != nil {
 		return err
 	}
+	e.stageRoutingOverlay(mgr)
 	return mgr.Restore(cfg)
 }
 
@@ -1905,6 +1940,7 @@ func (e *Executor) SysProxyImport(data []byte) error {
 	if err != nil {
 		return err
 	}
+	e.stageRoutingOverlay(mgr)
 	if err := mgr.Import(data); err != nil {
 		return err
 	}

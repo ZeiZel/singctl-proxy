@@ -42,10 +42,12 @@ type DNS struct {
 }
 
 type DNSServer struct {
-	Type   string `json:"type"` // "https", "local", ...
-	Tag    string `json:"tag"`
-	Server string `json:"server,omitempty"`
-	Detour string `json:"detour,omitempty"`
+	Type       string              `json:"type"` // "https", "local", "hosts", ...
+	Tag        string              `json:"tag"`
+	Server     string              `json:"server,omitempty"`
+	Detour     string              `json:"detour,omitempty"`
+	Path       string              `json:"path,omitempty"`
+	Predefined map[string][]string `json:"predefined,omitempty"`
 }
 
 // DNSRule routes matching DNS queries to a specific server. We use it in
@@ -346,30 +348,46 @@ type Transport struct {
 // --- Route ---
 
 type Route struct {
-	AutoDetectInterface   bool        `json:"auto_detect_interface,omitempty"`
-	DefaultInterface      string      `json:"default_interface,omitempty"`
-	Rules                 []RouteRule `json:"rules,omitempty"`
-	Final                 string      `json:"final,omitempty"`
-	DefaultDomainResolver string      `json:"default_domain_resolver,omitempty"`
+	AutoDetectInterface   bool           `json:"auto_detect_interface,omitempty"`
+	DefaultInterface      string         `json:"default_interface,omitempty"`
+	Rules                 []RouteRule    `json:"rules,omitempty"`
+	RuleSet               []RouteRuleSet `json:"rule_set,omitempty"`
+	Final                 string         `json:"final,omitempty"`
+	DefaultDomainResolver string         `json:"default_domain_resolver,omitempty"`
+}
+
+// RouteRuleSet declares a local generated sing-box source rule-set (or any
+// other rule-set) referenced by rule_set rules.
+type RouteRuleSet struct {
+	Type   string `json:"type"`
+	Tag    string `json:"tag"`
+	Format string `json:"format,omitempty"`
+	Path   string `json:"path,omitempty"`
 }
 
 // RouteRule is a wide struct (omitempty) covering exactly the rule shapes we
 // generate: sniff, ip_is_private→direct, domain_regex→direct, ip_cidr→direct,
 // and the tun-scoped hijack-dns.
 type RouteRule struct {
-	Action      string   `json:"action,omitempty"`
-	Timeout     string   `json:"timeout,omitempty"`
-	Inbound     []string `json:"inbound,omitempty"`
-	Protocol    string   `json:"protocol,omitempty"`
-	IPIsPrivate bool     `json:"ip_is_private,omitempty"`
-	DomainRegex []string `json:"domain_regex,omitempty"`
+	Action        string   `json:"action,omitempty"`
+	Timeout       string   `json:"timeout,omitempty"`
+	Inbound       []string `json:"inbound,omitempty"`
+	Protocol      string   `json:"protocol,omitempty"`
+	IPIsPrivate   bool     `json:"ip_is_private,omitempty"`
+	DomainRegex   []string `json:"domain_regex,omitempty"`
+	Domain        []string `json:"domain,omitempty"`
+	DomainKeyword []string `json:"domain_keyword,omitempty"`
 	// DomainSuffix matches a destination domain and its subdomains — used by
-	// firewall domain rules (see firewallRouteRules); nothing else generates it.
+	// firewall domain rules (see firewallRouteRules) and routing profiles.
 	DomainSuffix []string `json:"domain_suffix,omitempty"`
-	IPCIDR       []string `json:"ip_cidr,omitempty"`
-	ProcessName  []string `json:"process_name,omitempty"`
-	ProcessPath  []string `json:"process_path,omitempty"`
-	Outbound     string   `json:"outbound,omitempty"`
+	// RuleSet references route.rule_set tags. Routing profiles use it for
+	// custom geosite/geoip groups converted to local source rule-set files.
+	RuleSet         []string `json:"rule_set,omitempty"`
+	IPCIDR          []string `json:"ip_cidr,omitempty"`
+	ProcessName     []string `json:"process_name,omitempty"`
+	ProcessPath     []string `json:"process_path,omitempty"`
+	OverrideAddress string   `json:"override_address,omitempty"`
+	Outbound        string   `json:"outbound,omitempty"`
 }
 
 // --- Experimental ---

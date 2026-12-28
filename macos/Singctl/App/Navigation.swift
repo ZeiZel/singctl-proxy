@@ -31,6 +31,8 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
     /// "unsupported" for its SYSPROXY-* verbs rather than hiding the tab
     /// (see Backend.swift/TunnelBackend.swift).
     case sysProxy
+    /// Happ routing profile (preset / HTTPS / happ:// deep link).
+    case routing
     #if !APPSTORE
     case connections
     case apps
@@ -49,6 +51,7 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
         case .dashboard: return "Dashboard"
         case .proxies: return "Proxies"
         case .sysProxy: return "System proxy"
+        case .routing: return "Routing"
         #if !APPSTORE
         case .connections: return "Connections"
         case .apps: return "Apps"
@@ -67,6 +70,7 @@ enum Section: String, CaseIterable, Identifiable, Hashable {
         case .dashboard: return "gauge"
         case .proxies: return "bolt.horizontal"
         case .sysProxy: return "network"
+        case .routing: return "arrow.triangle.branch"
         #if !APPSTORE
         case .connections: return "list.bullet"
         case .apps: return "app.badge"
@@ -103,7 +107,7 @@ extension Section {
         #endif
         system.append(.settings)
         return [
-            SidebarGroup(title: "ROUTING", sections: [.dashboard, .proxies, .sysProxy]),
+            SidebarGroup(title: "ROUTING", sections: [.dashboard, .proxies, .routing, .sysProxy]),
             SidebarGroup(title: "ACTIVITY", sections: activity),
             SidebarGroup(title: "SYSTEM", sections: system),
         ]

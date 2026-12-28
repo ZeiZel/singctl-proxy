@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"singctl/internal/protocol"
+	"singctl/internal/routing"
 	"singctl/internal/singbox"
 )
 
@@ -23,6 +24,7 @@ type ProfileConfigBuilder struct {
 	URLTest    singbox.URLTestParams
 	PinTag     string
 	ForceGroup bool
+	Routing    *routing.Compiled
 }
 
 func (b ProfileConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
@@ -33,6 +35,7 @@ func (b ProfileConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
 		URLTest:    b.URLTest,
 		PinTag:     b.PinTag,
 		ForceGroup: b.ForceGroup,
+		Routing:    b.Routing,
 	})
 	if err != nil {
 		return nil, err
@@ -42,7 +45,7 @@ func (b ProfileConfigBuilder) ProxyConfig(physIface string) ([]byte, error) {
 }
 
 func (b ProfileConfigBuilder) ForwarderConfig() ([]byte, error) {
-	cfg, err := singbox.GenerateForwarderConfigSet(b.Registry, b.Profiles, b.Ports)
+	cfg, err := singbox.GenerateForwarderConfigOpts(b.Registry, b.Profiles, singbox.ForwarderOpts{Ports: b.Ports, Routing: b.Routing})
 	if err != nil {
 		return nil, err
 	}

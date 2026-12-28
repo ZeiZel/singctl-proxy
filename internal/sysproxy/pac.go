@@ -1,9 +1,11 @@
 package sysproxy
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"path"
+	"regexp"
 	"strings"
 )
 
@@ -12,11 +14,15 @@ import (
 // networksetup disable instead). Deterministic in the input lists' order —
 // see classifyRules.
 func GeneratePAC(cfg Config) (string, error) {
+	overlay := PACOverlay{}
+	if cfg.Overlay != nil {
+		overlay = *cfg.Overlay
+	}
 	switch cfg.Mode {
 	case ModeInclude:
-		return GenerateIncludePAC(cfg.Proxy, cfg.ProxyDirective()), nil
+		return generateIncludePACWithOverlay(cfg.Proxy, cfg.ProxyDirective(), overlay), nil
 	case ModeExclude:
-		return GenerateExcludePAC(cfg.Proxy, cfg.Direct, cfg.ProxyDirective(), cfg.BypassPlainHostnames), nil
+		return generateExcludePACWithOverlay(cfg.Proxy, cfg.Direct, cfg.ProxyDirective(), cfg.BypassPlainHostnames, overlay), nil
 	default:
 		return "", fmt.Errorf("sysproxy: mode %q has no PAC", cfg.Mode)
 	}
@@ -27,6 +33,10 @@ func GeneratePAC(cfg Config) (string, error) {
 // proxyRules may mix bare domains, glob patterns, and CIDRs — see
 // classifyRules.
 func GenerateIncludePAC(proxyRules []string, proxyDirective string) string {
+	return generateIncludePACWithOverlay(proxyRules, proxyDirective, PACOverlay{})
+}
+
+func generateIncludePACWithOverlay(proxyRules []string, proxyDirective string, overlay PACOverlay) string {
 	domains, globs, cidrs, nets := classifyRules(proxyRules)
 
 	var b strings.Builder
@@ -35,6 +45,10 @@ func GenerateIncludePAC(proxyRules []string, proxyDirective string) string {
 	b.WriteString("function FindProxyForURL(url, host) {\n")
 	b.WriteString("    host = (\"\" + host).toLowerCase();\n")
 	fmt.Fprintf(&b, "    var PROXY = %q;\n", proxyDirective)
+	if len(overlay.ProxyDomains) > 0 || len(overlay.ProxyExact) > 0 || len(overlay.ProxyKeywords) > 0 || len(overlay.ProxyRegex) > 0 {
+		b.WriteString("\n    // Routing profile block/proxy domain overrides — always sent to the daemon.\n")
+		writeOverlayChecks(&b, "RP", overlay.ProxyDomains, overlay.ProxyExact, overlay.ProxyKeywords, overlay.ProxyRegex, "PROXY")
+	}
 
 	if len(nets) > 0 {
 		b.WriteString("    if (/^\\d+(\\.\\d+){3}$/.test(host)) {\n")
@@ -58,6 +72,10 @@ func GenerateIncludePAC(proxyRules []string, proxyDirective string) string {
 // comment on [proxy] vs [direct] precedence). Both rule lists may mix bare
 // domains, glob patterns, and CIDRs — see classifyRules.
 func GenerateExcludePAC(proxyRules, directRules []string, proxyDirective string, bypassPlainHostnames bool) string {
+	return generateExcludePACWithOverlay(proxyRules, directRules, proxyDirective, bypassPlainHostnames, PACOverlay{})
+}
+
+func generateExcludePACWithOverlay(proxyRules, directRules []string, proxyDirective string, bypassPlainHostnames bool, overlay PACOverlay) string {
 	pDomains, pGlobs, pCidrs, pNets := classifyRules(proxyRules)
 	dDomains, dGlobs, dCidrs, dNets := classifyRules(directRules)
 
@@ -70,6 +88,13 @@ func GenerateExcludePAC(proxyRules, directRules []string, proxyDirective string,
 	b.WriteString("    host = (\"\" + host).toLowerCase();\n")
 	fmt.Fprintf(&b, "    var PROXY = %q;\n", proxyDirective)
 	b.WriteString("    var DIRECT = \"DIRECT\";\n")
+
+	if len(overlay.ProxyDomains) > 0 || len(overlay.ProxyExact) > 0 || len(overlay.ProxyKeywords) > 0 || len(overlay.ProxyRegex) > 0 {
+		b.WriteString("\n")
+		b.WriteString("    // 0) Routing profile block/proxy domain overrides — always sent to the daemon,\n")
+		b.WriteString("    // even when a DIRECT wildcard below would otherwise match.\n")
+		writeOverlayChecks(&b, "RP", overlay.ProxyDomains, overlay.ProxyExact, overlay.ProxyKeywords, overlay.ProxyRegex, "PROXY")
+	}
 
 	if len(pDomains) > 0 || len(pGlobs) > 0 || len(pNets) > 0 {
 		b.WriteString("\n")
@@ -111,10 +136,42 @@ func GenerateExcludePAC(proxyRules, directRules []string, proxyDirective string,
 		writeDomainBlock(&b, "D", dDomains, "DIRECT")
 	}
 
+	if len(overlay.DirectDomains) > 0 || len(overlay.DirectExact) > 0 || len(overlay.DirectKeywords) > 0 || len(overlay.DirectRegex) > 0 {
+		b.WriteString("\n")
+		b.WriteString("    // 5) Routing profile direct domain rules — bypass the proxy.\n")
+		writeOverlayChecks(&b, "RD", overlay.DirectDomains, overlay.DirectExact, overlay.DirectKeywords, overlay.DirectRegex, "DIRECT")
+	}
+
 	b.WriteString("\n")
 	b.WriteString("    return PROXY;\n")
 	b.WriteString("}\n")
 	return b.String()
+}
+
+// writeOverlayChecks emits compact domain-only routing-profile checks. Domain
+// suffixes reuse the hash-object walk; exact/keyword/regex entries use plain
+// JavaScript. IP/GeoIP entries never reach this function.
+func writeOverlayChecks(b *strings.Builder, prefix string, domains, exact, keywords, regex []string, ret string) {
+	if len(domains) > 0 {
+		writeDomainBlock(b, prefix+"D", domains, ret)
+	}
+	for _, value := range exact {
+		fmt.Fprintf(b, "    if (host === %s) return %s;\n", jsQuote(value), ret)
+	}
+	for _, value := range keywords {
+		fmt.Fprintf(b, "    if (host.indexOf(%s) >= 0) return %s;\n", jsQuote(value), ret)
+	}
+	for _, value := range regex {
+		fmt.Fprintf(b, "    if (new RegExp(%s, \"i\").test(host)) return %s;\n", jsQuote(value), ret)
+	}
+}
+
+func jsQuote(s string) string {
+	data, err := json.Marshal(s)
+	if err != nil {
+		return `""`
+	}
+	return string(data)
 }
 
 // classifyRules splits a Proxy/Direct rule list into its three shapes, each
@@ -253,7 +310,11 @@ func dottedMask(m net.IPMask) string {
 func MatchesExcludeDirect(cfg Config, host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
 
-	// 0) [proxy] override wins over everything below.
+	// 0) Routing-profile block/proxy overrides win over every DIRECT rule.
+	if cfg.Overlay != nil && matchesOverlayProxy(*cfg.Overlay, host) {
+		return false
+	}
+	// [proxy] override wins over everything below.
 	if matchesRuleSet(cfg.Proxy, host) {
 		return false
 	}
@@ -264,14 +325,52 @@ func MatchesExcludeDirect(cfg Config, host string) bool {
 	}
 
 	// 2/3/4) [direct] rules (CIDR literal / glob / domain+subdomain).
-	return matchesRuleSet(cfg.Direct, host)
+	if matchesRuleSet(cfg.Direct, host) {
+		return true
+	}
+	// 5) Routing-profile direct domain rules.
+	return cfg.Overlay != nil && matchesOverlayDirect(*cfg.Overlay, host)
 }
 
 // MatchesIncludeProxy reports whether host is proxied under
 // GenerateIncludePAC(cfg.Proxy, ...)'s rules: host matches a Proxy entry
 // (domain+subdomain, glob, or literal-IP CIDR).
 func MatchesIncludeProxy(cfg Config, host string) bool {
-	return matchesRuleSet(cfg.Proxy, strings.ToLower(strings.TrimSpace(host)))
+	host = strings.ToLower(strings.TrimSpace(host))
+	if cfg.Overlay != nil && matchesOverlayProxy(*cfg.Overlay, host) {
+		return true
+	}
+	return matchesRuleSet(cfg.Proxy, host)
+}
+
+func matchesOverlayProxy(o PACOverlay, host string) bool {
+	return matchesOverlayRules(o.ProxyDomains, o.ProxyExact, o.ProxyKeywords, o.ProxyRegex, host)
+}
+
+func matchesOverlayDirect(o PACOverlay, host string) bool {
+	return matchesOverlayRules(o.DirectDomains, o.DirectExact, o.DirectKeywords, o.DirectRegex, host)
+}
+
+func matchesOverlayRules(domains, exact, keywords, regex []string, host string) bool {
+	if matchesDomainSuffix(domains, host) {
+		return true
+	}
+	for _, value := range exact {
+		if host == strings.ToLower(value) {
+			return true
+		}
+	}
+	for _, value := range keywords {
+		if strings.Contains(host, strings.ToLower(value)) {
+			return true
+		}
+	}
+	for _, value := range regex {
+		if re, err := regexp.Compile("(?i)" + value); err == nil && re.MatchString(host) {
+			return true
+		}
+	}
+	return false
 }
 
 // matchesRuleSet reports whether host (already lowercased/trimmed) matches

@@ -251,9 +251,13 @@ func (m *procModule) validate() error {
 
 // controlModule: --attach, --stop, --status (manage a running instance).
 type controlModule struct {
-	attach bool
-	stop   bool
-	status bool
+	attach         bool
+	stop           bool
+	status         bool
+	routingImport  string
+	routingStatus  bool
+	routingRefresh bool
+	routingRemove  bool
 }
 
 func (m *controlModule) Descriptor() feature.Descriptor { return control.FeatureDescriptor() }
@@ -261,6 +265,14 @@ func (m *controlModule) Bind(fs *flag.FlagSet) {
 	fs.BoolVar(&m.attach, "attach", false, "follow the logs of a running singctl instance")
 	fs.BoolVar(&m.stop, "stop", false, "stop a running singctl instance")
 	fs.BoolVar(&m.status, "status", false, "print the status of a running singctl instance")
+	fs.StringVar(&m.routingImport, "routing-import", "", "enable a Happ routing profile: preset, https://…, or happ://routing/onadd/…")
+	fs.BoolVar(&m.routingStatus, "routing-status", false, "show the active routing profile, snapshot and freshness")
+	fs.BoolVar(&m.routingRefresh, "routing-refresh", false, "manually refresh the active routing profile and geodata")
+	fs.BoolVar(&m.routingRemove, "routing-remove", false, "remove the active routing profile and its snapshots")
+}
+
+func (m *controlModule) hasRoutingAction() bool {
+	return m.routingImport != "" || m.routingStatus || m.routingRefresh || m.routingRemove
 }
 
 // rootModule: global flags --version/-v, --man, --env-file.
@@ -362,12 +374,24 @@ func (c *cli) validate() error {
 		return err
 	}
 	if c.proxy.daemon {
-		if c.ctl.attach || c.ctl.stop || c.ctl.status {
-			return fmt.Errorf("--daemon cannot be combined with --attach/--stop/--status")
+		if c.ctl.attach || c.ctl.stop || c.ctl.status || c.ctl.hasRoutingAction() {
+			return fmt.Errorf("--daemon cannot be combined with --attach/--stop/--status/--routing-*")
 		}
 		if c.keys.noSave {
 			return fmt.Errorf("--daemon needs a saved key (the background process loads it); drop --no-save")
 		}
+	}
+	routingActions := 0
+	if c.ctl.routingImport != "" {
+		routingActions++
+	}
+	for _, set := range []bool{c.ctl.routingStatus, c.ctl.routingRefresh, c.ctl.routingRemove} {
+		if set {
+			routingActions++
+		}
+	}
+	if routingActions > 1 {
+		return fmt.Errorf("choose only one of --routing-import, --routing-status, --routing-refresh, --routing-remove")
 	}
 	return c.proc.validate()
 }

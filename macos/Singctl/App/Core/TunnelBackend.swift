@@ -190,6 +190,28 @@ final class TunnelBackend: Backend {
         throw TunnelBackendError.unsupported
     }
 
+    // MARK: - Happ routing profile
+    //
+    // TODO(datapath): the sandboxed App Store SKU has no daemon-side Happ
+    // routing importer/rule-set pipeline yet. Report unsupported instead of
+    // pretending a profile was applied.
+
+    func routingStatus() async throws -> RoutingStatus {
+        throw TunnelBackendError.unsupported
+    }
+
+    func routingImport(_ source: String) async throws {
+        throw TunnelBackendError.unsupported
+    }
+
+    func routingRefresh() async throws {
+        throw TunnelBackendError.unsupported
+    }
+
+    func routingRemove() async throws {
+        throw TunnelBackendError.unsupported
+    }
+
     // MARK: - Settings
 
     func settingsGet() async throws -> Settings {

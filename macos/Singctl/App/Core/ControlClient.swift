@@ -147,6 +147,29 @@ actor ControlClient {
         try decodeBarePID(await roundTrip("SUB-UPDATE"))
     }
 
+    // MARK: - Happ routing profile
+
+    /// ROUTING-STATUS reply: active profile, source, snapshot id and freshness.
+    func routingStatus() async throws -> RoutingStatus {
+        try decode(await roundTrip("ROUTING-STATUS"))
+    }
+
+    /// ROUTING-IMPORT enables a profile from `preset`, a public https:// Happ
+    /// profile URL or a happ://routing/onadd/<base64> deep link. This can fetch
+    /// profile + custom geodata, so the transport uses the long slow-command
+    /// timeout (matching Go's SlowDeadline).
+    func routingImport(_ source: String) async throws {
+        _ = try await roundTrip("ROUTING-IMPORT", source.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    func routingRefresh() async throws {
+        _ = try await roundTrip("ROUTING-REFRESH")
+    }
+
+    func routingRemove() async throws {
+        _ = try await roundTrip("ROUTING-REMOVE")
+    }
+
     // MARK: - System proxy (macOS PAC + `networksetup`, applied by the daemon)
 
     func sysProxyStatus() async throws -> SysProxyStatus {
@@ -337,6 +360,18 @@ actor ControlClient {
         }
     }
 
+    /// Mirrors Go's control.DeadlineFor: profile/geodata fetch commands get the
+    /// three-minute slow-command budget, everything else the fast 15s budget.
+    private static func timeout(for verb: String) -> Int32 {
+        switch verb.uppercased() {
+        case "ROUTING-IMPORT", "ROUTING-REFRESH", "SUB-LIST", "SUB-ADD", "SUB-REMOVE", "SUB-UPDATE",
+             "SYSPROXY-STATUS", "SYSPROXY-SET", "SYSPROXY-CONFIG", "SYSPROXY-IMPORT":
+            return 180
+        default:
+            return 15
+        }
+    }
+
     private func decodeBarePID(_ reply: String) throws -> Int {
         guard let pid = Int(reply.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             throw ControlClientError.badReply(reply)
@@ -356,7 +391,7 @@ actor ControlClient {
             throw ControlClientError.noDaemon
         }
         let connectTimeout = self.connectTimeout
-        let ioTimeout = self.ioTimeout
+        let ioTimeout = Self.timeout(for: verb)
         var raw: String
         do {
             raw = try await roundTrip(

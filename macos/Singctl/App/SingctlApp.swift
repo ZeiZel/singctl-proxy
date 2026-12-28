@@ -153,6 +153,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
 
+    /// macOS hands happ://routing/onadd/<base64> links here. Nothing is sent
+    /// to the daemon until the user explicitly confirms the import in a native
+    /// alert; the daemon then validates the link and downloads profile/geodata
+    /// over bounded public HTTPS only.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            handleRoutingDeepLink(url)
+        }
+    }
+
+    private func handleRoutingDeepLink(_ url: URL) {
+        let raw = url.absoluteString
+        guard raw.lowercased().hasPrefix("happ://routing/onadd/") else {
+            presentAlert(
+                title: "Unsupported Happ routing link",
+                message: "Only happ://routing/onadd/<base64> links can be imported. Links that merely add or disable a profile are not applied automatically."
+            )
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Import Happ routing profile?"
+        alert.informativeText = "This enables the routing profile encoded in the link for singctl's proxy and VPN, replacing any active routing profile. The daemon fetches the profile's HTTPS geosite.dat/geoip.dat from public hosts only; a failed import keeps the previous snapshot."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Import and Enable")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard let backend = backend else {
+            presentAlert(title: "Daemon unavailable", message: "The singctl backend is not ready; no routing profile was imported.")
+            return
+        }
+        Task { @MainActor in
+            do {
+                try await backend.routingImport(raw)
+                NotificationCenter.default.post(name: .routingDidChange, object: nil)
+                presentAlert(title: "Routing profile enabled", message: "The Happ routing profile was validated, compiled and applied to proxy/VPN route generation.")
+            } catch {
+                presentAlert(title: "Routing import failed", message: error.localizedDescription)
+            }
+        }
+    }
+
+    private func presentAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
     /// Creates or tears down the `NSStatusItem` to match the "show menu-bar
     /// item" preference. Idempotent in both directions so the initial
     /// `sink` emission and a later manual toggle behave identically.
@@ -545,6 +594,7 @@ private struct DetailView: View {
             case .dashboard:   DashboardScreen()
             case .proxies:     ProxiesScreen()
             case .sysProxy:    SysProxyScreen()
+            case .routing:     RoutingScreen()
             #if !APPSTORE
             case .connections: ConnectionsScreen()
             case .apps:        AppsScreen()

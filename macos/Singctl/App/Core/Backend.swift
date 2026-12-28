@@ -136,6 +136,30 @@ protocol Backend: AnyObject {
     /// unsupported.
     func subUpdate() async throws -> Int
 
+    // MARK: - Happ routing profile
+    //
+    // The active Happ-compatible profile is compiled by the daemon and applied
+    // to both real proxy and VPN route configs, with compact domain-only PAC
+    // overrides (never GeoIP). Dev-ID: ROUTING-* control verbs. App Store:
+    // unsupported in this build.
+    //
+    // SAFETY: routingImport/routingRefresh/routingRemove mutate durable daemon
+    // state and route generation. Callers must invoke them only from explicit
+    // user actions, never from initial screen loading.
+
+    /// Active routing profile, source, snapshot freshness and last error.
+    func routingStatus() async throws -> RoutingStatus
+
+    /// Imports and enables a profile from `preset`, a public https:// Happ
+    /// profile URL, or a happ://routing/onadd/<base64> link.
+    func routingImport(_ source: String) async throws
+
+    /// Manually refetches profile + geodata; failure keeps the last good snapshot.
+    func routingRefresh() async throws
+
+    /// Removes the active profile and its durable snapshots.
+    func routingRemove() async throws
+
     // MARK: - Settings
 
     func settingsGet() async throws -> Settings

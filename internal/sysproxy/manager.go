@@ -45,8 +45,9 @@ type Manager struct {
 	server *pacServer
 	diag   PortDiagnostics
 
-	mu  sync.Mutex
-	cfg Config
+	mu      sync.Mutex
+	cfg     Config
+	overlay PACOverlay
 	// Keep the desired rules separate from the network state we own.
 	previous *State // pre-activation settings, preserved through live edits
 	paused   bool   // the runtime has no local listeners
@@ -70,6 +71,49 @@ func NewManager(ns NetworkSetup) *Manager {
 func (m *Manager) WithPortDiagnostics(diag PortDiagnostics) *Manager {
 	m.diag = diag
 	return m
+}
+
+// StageRoutingOverlay stores the runtime-only PAC overlay without applying
+// anything. The daemon calls this before Restore/Apply so the generated PAC
+// and bypass list already reflect the active routing profile.
+func (m *Manager) StageRoutingOverlay(o PACOverlay) {
+	m.mu.Lock()
+	m.overlay = o.clone()
+	m.mu.Unlock()
+}
+
+// UpdateRoutingOverlay replaces the overlay and, when a PAC is active,
+// regenerates and applies it immediately (updating both PAC body and bypass
+// list). It is transactional: if applying the new overlay fails, the previous
+// overlay is restored and re-applied, and the original failure is returned
+// (joined with any rollback failure). While paused/off it only stages the
+// overlay for the next start.
+func (m *Manager) UpdateRoutingOverlay(o PACOverlay) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prev := m.overlay
+	m.overlay = o.clone()
+	if m.paused || m.cfg.Mode == ModeOff {
+		return nil
+	}
+	if err := m.applyLocked(m.cfg); err != nil {
+		m.overlay = prev
+		if restoreErr := m.applyLocked(m.cfg); restoreErr != nil {
+			return fmt.Errorf("%w (restore previous routing overlay: %v)", err, restoreErr)
+		}
+		return err
+	}
+	return nil
+}
+
+func (m *Manager) effectiveLocked(cfg Config) Config {
+	if m.overlay.Empty() {
+		cfg.Overlay = nil
+		return cfg
+	}
+	o := m.overlay.clone()
+	cfg.Overlay = &o
+	return cfg
 }
 
 // Config returns the desired rules, including while the runtime is off.
@@ -138,6 +182,7 @@ func (m *Manager) Apply(cfg Config) error {
 }
 
 func (m *Manager) applyLocked(cfg Config) error {
+	cfg = m.effectiveLocked(cfg)
 	switch cfg.Mode {
 	case ModeOff:
 		if _, err := m.releaseLocked(); err != nil {
@@ -185,7 +230,7 @@ func (m *Manager) applyLocked(cfg Config) error {
 			return cause
 		}
 		active := State{AutoProxyEnabled: true, AutoProxyURL: newURL,
-			BypassDomains: bypassDomainsFor(cfg.Direct)}
+			BypassDomains: bypassDomainsForConfig(cfg)}
 		if err := m.activate(cfg.Service, active); err != nil {
 			return rollback(err)
 		}
@@ -265,7 +310,7 @@ func (m *Manager) releaseLocked() (*State, error) {
 	if current.AutoProxyURL != m.server.url() || !current.AutoProxyEnabled {
 		return &target, nil
 	}
-	if !slices.Equal(current.BypassDomains, bypassDomainsFor(m.cfg.Direct)) {
+	if !slices.Equal(current.BypassDomains, bypassDomainsForConfig(m.cfg)) {
 		target.BypassDomains = current.BypassDomains
 	}
 	target.WebProxyEnabled = target.WebProxyEnabled || current.WebProxyEnabled
@@ -332,6 +377,7 @@ func (m *Manager) Restore(cfg Config) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	cfg = m.effectiveLocked(cfg)
 	if cfg.Mode == ModeOff && m.previous == nil {
 		m.cfg = cfg
 		return nil
@@ -415,7 +461,7 @@ func (m *Manager) cleanupStalePAC(cfg Config) error {
 	}
 	addr := fmt.Sprintf("127.0.0.1:%d", cfg.PACPort)
 	if !current.AutoProxyEnabled || current.AutoProxyURL != "http://"+addr+legacyPACPath ||
-		!slices.Equal(current.BypassDomains, bypassDomainsFor(cfg.Direct)) {
+		!slices.Equal(current.BypassDomains, bypassDomainsForConfig(cfg)) {
 		return nil
 	}
 	if !pacEndpointRefused(addr) {
@@ -454,8 +500,14 @@ func (m *Manager) cleanupLegacyEphemeralPAC(cfg Config) error {
 	if !current.AutoProxyEnabled || current.WebProxyEnabled || current.SecureWebProxyEnabled {
 		return nil
 	}
-	savedBypass := bypassDomainsFor(cfg.Direct)
-	if len(savedBypass) == 0 || !slices.Equal(current.BypassDomains, savedBypass) {
+	savedBypass := bypassDomainsForConfig(cfg)
+	// With an active routing overlay the OS bypass list is intentionally
+	// suppressed (empty). That empty list is still the exact value singctl
+	// installed, so it must not prevent recognizing our own dead ephemeral
+	// PAC after a crash/restart. Without overlay, keep the original non-empty
+	// evidence requirement.
+	if (len(savedBypass) == 0 && (cfg.Overlay == nil || cfg.Overlay.Empty())) ||
+		!slices.Equal(current.BypassDomains, savedBypass) {
 		return nil
 	}
 	addr, ok := legacyEphemeralPACAddress(current.AutoProxyURL)
@@ -546,6 +598,18 @@ func (m *Manager) ReclaimPort() error {
 		return fmt.Errorf("sysproxy: reclaim port: %s does not match singctl's own legacy PAC agent shape — refusing to touch a LaunchAgent that isn't verifiably ours", path)
 	}
 	return m.diag.RemoveLegacyPACAgent()
+}
+
+// bypassDomainsForConfig returns the OS bypass list for cfg. When a routing
+// overlay is active it returns nil: OS bypass matching happens outside the
+// PAC, so a direct wildcard such as "*.ru" would otherwise bypass a routing
+// profile's block/proxy override. The PAC itself still returns DIRECT for the
+// direct rules, so no direct match is lost.
+func bypassDomainsForConfig(cfg Config) []string {
+	if cfg.Overlay != nil && !cfg.Overlay.Empty() {
+		return nil
+	}
+	return bypassDomainsFor(cfg.Direct)
 }
 
 // bypassDomainsFor extracts the domain/glob-shaped entries from a Direct
