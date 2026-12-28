@@ -32,6 +32,10 @@ struct SingctlPreviewMain {
             runProxyChecks()
             return
         }
+        if CommandLine.arguments.contains("--tray-checks") {
+            runTrayChecks()
+            return
+        }
         if CommandLine.arguments.contains("--update-checks") {
             runUpdateChecks()
             return
@@ -104,16 +108,32 @@ struct SingctlPreviewMain {
         // surface popup-free so the real UpdateSettingsSection is the subject.
         SettingsScreen.previewShowUpdatesFirst = options.showsUpdateSettings
 
-        let content = PreviewPresentation {
-            RootView(initialSection: options.section)
-                .environmentObject(store)
-                .environment(\.backend, backend)
-                .environment(\.controlClient, control)
-                .environment(\.updateController, updateController)
-                .appTheme()
-                .environment(\.controlActiveState, .key)
+        let content: AnyView
+        if options.isTray {
+            content = AnyView(
+                TrayPreviewPresentation {
+                    MenuBarContentView()
+                        .environmentObject(store)
+                        .environment(\.backend, backend)
+                        .appTheme()
+                        .environment(\.controlActiveState, .key)
+                }
+                .preferredColorScheme(options.colorScheme)
+            )
+        } else {
+            content = AnyView(
+                PreviewPresentation {
+                    RootView(initialSection: options.section)
+                        .environmentObject(store)
+                        .environment(\.backend, backend)
+                        .environment(\.controlClient, control)
+                        .environment(\.updateController, updateController)
+                        .appTheme()
+                        .environment(\.controlActiveState, .key)
+                }
+                .preferredColorScheme(options.colorScheme)
+            )
         }
-        .preferredColorScheme(options.colorScheme)
 
         let hosting = NSHostingView(rootView: content)
         let window = PreviewWindow(
@@ -558,6 +578,201 @@ struct SingctlPreviewMain {
             window.contentView = nil
         }
         print("Screen fixture checks passed for \(Section.allCases.count) screens")
+        exit(0)
+    }
+
+    /// Exercises the real menu-bar popover in running and offline states:
+    /// action buttons must span the 208 pt content width (inside 16 pt
+    /// padding), paint background/border across that width, and accept clicks
+    /// at both ends of the styled area. Also keeps regular AppButtons compact.
+    @MainActor
+    private static func runTrayChecks() {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
+            fputs("Tray popover checks stalled\n", stderr)
+            exit(1)
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        DaemonLauncher.harnessInstalled = true
+
+        func waitUntil(_ what: String, timeout: TimeInterval = 4, _ condition: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: timeout)
+            while !condition() && Date() < deadline {
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+            }
+            precondition(condition(), "Timed out waiting for \(what)")
+        }
+
+        func host<Content: View>(_ content: Content) -> (NSWindow, NSHostingView<Content>) {
+            let hosting = NSHostingView(rootView: content)
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 240, height: 300),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            window.appearance = NSAppearance(named: .darkAqua)
+            hosting.appearance = NSAppearance(named: .darkAqua)
+            window.layoutIfNeeded()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            return (window, hosting)
+        }
+
+        func trayButtons(in hosting: NSView) -> [NSRect] {
+            descendants(of: hosting)
+                .filter { String(describing: type(of: $0)) == "_FocusRingView" }
+                .map(\.frame)
+                .sorted { $0.minY < $1.minY }
+        }
+
+        func snapshot(_ hosting: NSView) -> NSBitmapImageRep {
+            let width = Int(hosting.bounds.width.rounded())
+            let height = Int(hosting.bounds.height.rounded())
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ) else { preconditionFailure("Could not allocate tray snapshot") }
+            rep.size = hosting.bounds.size
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            return rep
+        }
+
+        func rgb(_ rep: NSBitmapImageRep, _ x: Int, _ y: Int) -> Int {
+            guard x >= 0, y >= 0, x < rep.pixelsWide, y < rep.pixelsHigh,
+                  let color = rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                preconditionFailure("Tray snapshot sample out of bounds: \(x),\(y)")
+            }
+            let r = Int((color.redComponent * 255).rounded())
+            let g = Int((color.greenComponent * 255).rounded())
+            let b = Int((color.blueComponent * 255).rounded())
+            return (r << 16) | (g << 8) | b
+        }
+
+        func verifyFullWidthButton(_ hosting: NSView, frame: NSRect, label: String) {
+            precondition(
+                abs(frame.minX - 16) <= 0.5 && abs(frame.maxX - 224) <= 0.5
+                    && abs(frame.height - 34) <= 0.5,
+                "\(label) button frame is not full content width: \(frame)"
+            )
+            let rep = snapshot(hosting)
+            let canvas = rgb(rep, 2, 2)
+            let xs = Int(frame.minX.rounded())..<Int(frame.maxX.rounded())
+            let midY = Int(frame.midY.rounded())
+            let row = xs.map { rgb(rep, $0, midY) }
+            let leftFill = rgb(rep, xs.lowerBound + 4, midY)
+            let rightFill = rgb(rep, xs.upperBound - 5, midY)
+            precondition(leftFill != canvas && rightFill != canvas && leftFill == rightFill,
+                         "\(label) background does not fill the content width")
+            precondition(row.first != canvas && row.first != leftFill
+                            && row.last != canvas && row.last != leftFill,
+                         "\(label) border does not span the content width")
+        }
+
+        func click(_ host: NSHostingView<some View>, _ window: NSWindow, at point: NSPoint) {
+            let windowPoint = host.convert(point, to: nil)
+            for type in [NSEvent.EventType.leftMouseDown, NSEvent.EventType.leftMouseUp] {
+                guard let event = NSEvent.mouseEvent(
+                    with: type, location: windowPoint, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: 1, pressure: 1
+                ) else { preconditionFailure("Could not create tray click event") }
+                window.sendEvent(event)
+            }
+        }
+
+        // Running state: Open window (ghost) + Stop daemon (danger).
+        let runningBackend = DemoBackend()
+        let runningStore = LiveStore.previewSnapshot(
+            backend: runningBackend,
+            status: DemoBackend.status,
+            trafficSamples: DemoBackend.trafficSamples,
+            totalUp: 0, totalDown: 0, connections: [], latency: .empty
+        )
+        let (runningWindow, runningHost) = host(
+            MenuBarContentView()
+                .environmentObject(runningStore)
+                .environment(\.backend, runningBackend)
+                .appTheme()
+        )
+        let runningFrames = trayButtons(in: runningHost)
+        precondition(runningFrames.count == 2, "Expected Open window and Stop daemon, got \(runningFrames)")
+        verifyFullWidthButton(runningHost, frame: runningFrames[0], label: "Open window")
+        verifyFullWidthButton(runningHost, frame: runningFrames[1], label: "Stop daemon")
+
+        // Entire click target: both far edges of Stop daemon must trigger it,
+        // while padding just outside the styled button must not. Keep the test
+        // window off-screen so no UI appears.
+        let stopFrame = runningFrames[1]
+        runningWindow.setFrameOrigin(NSPoint(x: -10000, y: -10000))
+        runningWindow.makeKeyAndOrderFront(nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        click(runningHost, runningWindow, at: NSPoint(x: stopFrame.maxX - 3, y: stopFrame.midY))
+        waitUntil("Stop daemon right-edge click") { runningBackend.stopCalls == 1 }
+        click(runningHost, runningWindow, at: NSPoint(x: stopFrame.minX + 3, y: stopFrame.midY))
+        waitUntil("Stop daemon left-edge click") { runningBackend.stopCalls == 2 }
+        click(runningHost, runningWindow, at: NSPoint(x: stopFrame.maxX + 4, y: stopFrame.midY))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.08))
+        precondition(runningBackend.stopCalls == 2, "Click outside the button must not trigger Stop daemon")
+        runningWindow.orderOut(nil)
+        runningWindow.contentView = nil
+        runningWindow.close()
+
+        // Offline installed state: Start daemon (loading-capable ghost) joins
+        // Open window and Stop daemon, all spanning the same content width.
+        let offlineBackend = DemoBackend()
+        let offlineStore = LiveStore(backend: offlineBackend, consoleProvider: { _ in [] })
+        let (offlineWindow, offlineHost) = host(
+            MenuBarContentView()
+                .environmentObject(offlineStore)
+                .environment(\.backend, offlineBackend)
+                .appTheme()
+        )
+        let offlineFrames = trayButtons(in: offlineHost)
+        precondition(offlineFrames.count == 3, "Expected Start daemon, Open window and Stop daemon, got \(offlineFrames)")
+        for (index, frame) in offlineFrames.enumerated() {
+            verifyFullWidthButton(offlineHost, frame: frame, label: "Offline tray button \(index)")
+        }
+        offlineWindow.contentView = nil
+        offlineWindow.close()
+
+        // Loading/disabled states keep full-width geometry, while a regular
+        // AppButton without fullWidth stays compact for unrelated screens.
+        let stateFixture = VStack(spacing: 8) {
+            AppButton("Open window", kind: .ghost, icon: "macwindow", fullWidth: true) {}
+            AppButton(
+                "Stop daemon", kind: .danger, icon: "power",
+                isLoading: true, fullWidth: true
+            ) {}
+            AppButton(
+                "Stop daemon", kind: .danger, icon: "power",
+                disabled: true, fullWidth: true
+            ) {}
+            AppButton("Open window", kind: .ghost, icon: "macwindow") {}
+        }
+        .padding(16)
+        .frame(width: 240)
+        .background(Color.sCanvas)
+        let (stateWindow, stateHost) = host(stateFixture)
+        let stateFrames = trayButtons(in: stateHost)
+        precondition(stateFrames.count == 4, "Expected four AppButton fixtures, got \(stateFrames)")
+        for (index, name) in ["ghost", "danger loading", "danger disabled"].enumerated() {
+            verifyFullWidthButton(stateHost, frame: stateFrames[index], label: name)
+        }
+        precondition(
+            stateFrames[3].width < 208,
+            "Non-fullWidth AppButton must keep its intrinsic width: \(stateFrames[3])"
+        )
+        stateWindow.contentView = nil
+        stateWindow.close()
+
+        DaemonLauncher.harnessInstalled = nil
+        print("Tray popover checks passed")
         exit(0)
     }
 
@@ -1204,6 +1419,7 @@ private final class PreviewWindow: NSWindow {
 
 private struct CaptureOptions {
     let section: Section
+    let isTray: Bool
     let colorScheme: ColorScheme
     let canvasSize: CGSize
     let output: URL
@@ -1222,6 +1438,7 @@ private struct CaptureOptions {
         // `--update offer|postinstall|settings` is sugar for an update
         // capture: it forces the relevant screen and opens the surface.
         let updateArg = value(after: "--update")
+        self.isTray = value(after: "--screen") == "tray"
         let parsedSection: Section
         switch value(after: "--screen") {
         case "dashboard": parsedSection = .dashboard
@@ -1259,10 +1476,17 @@ private struct CaptureOptions {
         // explicit opt-in for alternate visual QA captures.
         colorScheme = value(after: "--appearance") == "light" ? .light : .dark
         let narrow = value(after: "--width") == "narrow"
-        canvasSize = narrow ? CGSize(width: 980, height: 860) : CGSize(width: 1400, height: 920)
-        let defaultName = updateScreen == .none
-            ? "docs/images/singctl-swiftui-dashboard.png"
-            : "docs/images/singctl-swiftui-update-\(updateArg ?? "offer").png"
+        canvasSize = narrow
+            ? CGSize(width: 980, height: 860)
+            : (isTray ? CGSize(width: 340, height: 360) : CGSize(width: 1400, height: 920))
+        let defaultName: String
+        if isTray {
+            defaultName = "docs/images/singctl-tray-popover.png"
+        } else if updateScreen == .none {
+            defaultName = "docs/images/singctl-swiftui-dashboard.png"
+        } else {
+            defaultName = "docs/images/singctl-swiftui-update-\(updateArg ?? "offer").png"
+        }
         output = URL(fileURLWithPath: value(after: "--output") ?? defaultName)
     }
 
@@ -1320,6 +1544,36 @@ private struct PreviewPresentation<Content: View>: View {
                     }
                     .shadow(color: Color.black.opacity(0.18), radius: 28, y: 14)
             }
+        }
+    }
+}
+
+/// Presentation-only backdrop around the real menu-bar popover content.
+private struct TrayPreviewPresentation<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) { self.content = content() }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: colorScheme == .dark
+                    ? [Color(red: 0.07, green: 0.09, blue: 0.15), Color(red: 0.12, green: 0.16, blue: 0.27)]
+                    : [Color(red: 0.92, green: 0.94, blue: 1.0), Color(red: 0.82, green: 0.87, blue: 0.98)],
+                startPoint: .topLeading, endPoint: .bottomTrailing
+            )
+
+            content
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(
+                            Color.white.opacity(colorScheme == .dark ? 0.18 : 0.55),
+                            lineWidth: 1
+                        )
+                }
+                .shadow(color: Color.black.opacity(0.24), radius: 18, y: 8)
         }
     }
 }
@@ -1559,6 +1813,7 @@ private final class DemoBackend: Backend {
     private(set) var statusCalls = 0
     private(set) var connectionsCalls = 0
     private(set) var latencyCalls = 0
+    private(set) var stopCalls = 0
     var suspendLatency = false
     var failStatus = false
     private var latencyContinuation: CheckedContinuation<Latency, Never>?
@@ -1573,7 +1828,7 @@ private final class DemoBackend: Backend {
         try await onSetMode?(mode)
         currentStatus.mode = mode
     }
-    func stop() async throws {}
+    func stop() async throws { stopCalls += 1 }
     func traffic() async throws -> Traffic {
         trafficCalls += 1
         return Traffic(up: 4_821_540_864, down: 18_704_842_752)

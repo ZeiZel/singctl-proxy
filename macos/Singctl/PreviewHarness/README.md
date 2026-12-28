@@ -18,17 +18,19 @@ xcodebuild -project Singctl.xcodeproj -scheme SingctlPreview -configuration Debu
 "$DERIVED/Build/Products/Debug/SingctlPreview" --screen dashboard --output "$DERIVED/singctl-dashboard.png"
 ```
 
-`--screen` supports all nine screens: `dashboard`, `proxies`, `routing`,
-`sysproxy` (`system-proxy`), `connections`, `apps`, `keys`, `logs`, `settings`. Pass
-`--appearance light` for Light captures or `--width narrow` for the compact
-layout. The default and README hero appearance is Dark; System is the default
-theme preference so `--appearance` stays in control.
+`--screen` supports all nine screens (`dashboard`, `proxies`, `routing`,
+`sysproxy` / `system-proxy`, `connections`, `apps`, `keys`, `logs`, `settings`)
+plus `tray` for the real menu-bar popover content with full-width action
+buttons. Pass `--appearance light` for Light captures or `--width narrow` for
+the compact layout. The default and README hero appearance is Dark; System is
+the default theme preference so `--appearance` stays in control.
 
 Local semantic checks (no screen capture, all against in-memory fixtures;
 run in the same shell so `DERIVED` still points at the temp build directory):
 
 ```sh
 "$DERIVED/Build/Products/Debug/SingctlPreview" --proxies-checks
+"$DERIVED/Build/Products/Debug/SingctlPreview" --tray-checks
 "$DERIVED/Build/Products/Debug/SingctlPreview" --mode-switch-checks
 "$DERIVED/Build/Products/Debug/SingctlPreview" --energy-checks
 "$DERIVED/Build/Products/Debug/SingctlPreview" --theme-checks
@@ -49,6 +51,13 @@ run in the same shell so `DERIVED` still points at the temp build directory):
   pre-existing 671 pt minimum. All backend/control interactions are local
   suspended/returned fixtures; no socket, daemon, network, or real profile is
   touched.
+- `--tray-checks` focuses the real `MenuBarContentView` in running and offline
+  installed states and checks that Open window, Stop daemon and Start daemon
+  fill the 208 pt popover content width (16 pt side padding), including the
+  drawn background and border, in normal/loading/disabled states. It also
+  clicks both far edges of Stop daemon in an off-screen fixture window to prove
+  the entire styled width is hit-testable, and confirms a regular `AppButton`
+  without `fullWidth` keeps its compact intrinsic width.
 - `--mode-switch-checks` focuses the real Dashboard mode selector in a hidden
   window and checks the first switch, repeated input, rejection, rollback,
   transitioning presentation, acknowledgement publication, and the

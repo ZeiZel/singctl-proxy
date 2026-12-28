@@ -13,17 +13,20 @@ struct AppButton: View {
     var icon: String?
     var isLoading: Bool = false
     var disabled: Bool = false
+    var fullWidth: Bool = false
     let action: () -> Void
 
     init(
         _ title: String, kind: Kind = .primary, icon: String? = nil,
-        isLoading: Bool = false, disabled: Bool = false, action: @escaping () -> Void
+        isLoading: Bool = false, disabled: Bool = false, fullWidth: Bool = false,
+        action: @escaping () -> Void
     ) {
         self.title = title
         self.kind = kind
         self.icon = icon
         self.isLoading = isLoading
         self.disabled = disabled
+        self.fullWidth = fullWidth
         self.action = action
     }
 
@@ -33,7 +36,7 @@ struct AppButton: View {
         Button(role: kind == .danger ? .destructive : nil, action: action) {
             labelContent
         }
-        .buttonStyle(AppButtonStyle(kind: kind))
+        .buttonStyle(AppButtonStyle(kind: kind, fullWidth: fullWidth))
         .disabled(isDisabled)
         .opacity(isDisabled ? 0.55 : 1)
         .help(title)
@@ -66,13 +69,14 @@ struct AppButton: View {
 
 private struct AppButtonStyle: ButtonStyle {
     let kind: AppButton.Kind
+    let fullWidth: Bool
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(foreground)
             .padding(.horizontal, 12)
-            .frame(minHeight: 34)
+            .frame(maxWidth: fullWidth ? .infinity : nil, minHeight: 34)
             .background(background.opacity(configuration.isPressed ? 0.78 : 1),
                         in: RoundedRectangle(cornerRadius: Radius.action, style: .continuous))
             .overlay(

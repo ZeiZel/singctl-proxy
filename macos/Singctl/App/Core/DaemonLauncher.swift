@@ -69,12 +69,21 @@ enum DaemonLauncher {
     /// How long to wait for the started daemon to advertise instance.json.
     static let startupTimeout: Duration = .seconds(8)
 
+    #if SCREENSHOT_HARNESS
+    /// Preview harness injects whether the LaunchDaemon is installed so
+    /// offline-popover captures and checks never stat the host machine.
+    nonisolated(unsafe) static var harnessInstalled: Bool?
+    #endif
+
     /// Whether the LaunchDaemon plist exists at all — distinguishes "not
     /// installed" (point at the installer, offer nothing) from "installed
     /// but not currently running" (offer to start it). Cheap: a single
     /// `stat`, safe to call from a view body on every render.
     static func isInstalled() -> Bool {
-        FileManager.default.fileExists(atPath: plistPath)
+        #if SCREENSHOT_HARNESS
+        if let harnessInstalled { return harnessInstalled }
+        #endif
+        return FileManager.default.fileExists(atPath: plistPath)
     }
 
     /// Runs the privileged bootstrap. Throws `.notInstalled` immediately

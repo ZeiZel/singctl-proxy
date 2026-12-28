@@ -714,7 +714,7 @@ private struct DetailView: View {
 
 /// Compact `MenuBarExtra` content: running status, a mode toggle, and quick
 /// actions ("Open window" / "Stop daemon").
-private struct MenuBarContentView: View {
+struct MenuBarContentView: View {
     @EnvironmentObject private var store: LiveStore
     @Environment(\.backend) private var backend
     @Environment(\.openWindow) private var openWindow
@@ -817,11 +817,11 @@ private struct MenuBarContentView: View {
 
             Divider().overlay(Color.sBorder)
 
-            AppButton("Open window", kind: .ghost, icon: "macwindow") {
+            AppButton("Open window", kind: .ghost, icon: "macwindow", fullWidth: true) {
                 NSApp.activate(ignoringOtherApps: true)
                 openWindow(id: "main")
             }
-            AppButton("Stop daemon", kind: .danger, icon: "power") {
+            AppButton("Stop daemon", kind: .danger, icon: "power", fullWidth: true) {
                 Task { try? await backend.stop() }
             }
         }
@@ -865,7 +865,10 @@ private struct MenuBarContentView: View {
     private var startDaemonSection: some View {
         VStack(alignment: .leading, spacing: Spacing.xs) {
             if DaemonLauncher.isInstalled() {
-                AppButton("Start daemon", kind: .ghost, icon: "bolt.fill", isLoading: isStartingDaemon) {
+                AppButton(
+                    "Start daemon", kind: .ghost, icon: "bolt.fill",
+                    isLoading: isStartingDaemon, fullWidth: true
+                ) {
                     startDaemon()
                 }
                 .help("macOS will ask for an administrator password to start the daemon.")
