@@ -64,6 +64,15 @@ if grep -q '<string>--daemon</string>' "$ROOT/packaging/macos/scripts/postinstal
 	exit 1
 fi
 
+# The postinstall GUI launch must run as the console user with the real HOME;
+# a bare sudo launch inherits the installer's root/empty HOME and opens offline.
+POSTINSTALL="$ROOT/packaging/macos/scripts/postinstall"
+grep -Fq 'launchctl asuser "$CONSOLE_UID" sudo -H -u "$REAL_USER" /usr/bin/open --env "HOME=$REAL_HOME" -a /Applications/Singctl.app' "$POSTINSTALL"
+if grep -Fq 'sudo -u "$REAL_USER" open -a /Applications/Singctl.app' "$POSTINSTALL"; then
+	printf 'postinstall must not launch the GUI with installer-inherited HOME\n' >&2
+	exit 1
+fi
+
 # Static release verification accepts the exact linker value and rejects an
 # absent or different value without executing the artifact.
 printf '%s\n' 'build -ldflags "-X main.version=1.16.0 -s -w"' \

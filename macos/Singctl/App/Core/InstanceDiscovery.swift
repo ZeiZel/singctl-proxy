@@ -19,6 +19,24 @@ struct SingctlInstance: Codable, Equatable {
     var clashSecret: String
     var startedAt: String
 
+    init(
+        pid: Int,
+        mode: String,
+        logPath: String,
+        controlSocket: String,
+        clashAPIAddr: String,
+        clashSecret: String,
+        startedAt: String
+    ) {
+        self.pid = pid
+        self.mode = mode
+        self.logPath = logPath
+        self.controlSocket = controlSocket
+        self.clashAPIAddr = clashAPIAddr
+        self.clashSecret = clashSecret
+        self.startedAt = startedAt
+    }
+
     private enum CodingKeys: String, CodingKey {
         case pid
         case mode
@@ -28,6 +46,17 @@ struct SingctlInstance: Codable, Equatable {
         case clashSecret = "clash_secret"
         case startedAt = "started_at"
     }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        pid = try container.decode(Int.self, forKey: .pid)
+        mode = try container.decode(String.self, forKey: .mode)
+        logPath = try container.decode(String.self, forKey: .logPath)
+        controlSocket = try container.decode(String.self, forKey: .controlSocket)
+        clashAPIAddr = try container.decodeIfPresent(String.self, forKey: .clashAPIAddr) ?? ""
+        clashSecret = try container.decodeIfPresent(String.self, forKey: .clashSecret) ?? ""
+        startedAt = try container.decode(String.self, forKey: .startedAt)
+    }
 }
 
 /// Reads and interprets ~/.config/singctl/instance.json, mirroring
@@ -36,14 +65,51 @@ struct SingctlInstance: Codable, Equatable {
 /// up immediately without caching.
 enum InstanceDiscovery {
 
-    /// ~/.config/singctl — the daemon's config dir. Matches configDir() in
-    /// gui/bridge/daemon.go exactly (HOME-relative, no XDG_CONFIG_HOME override,
-    /// since the daemon itself pins HOME for the LaunchDaemon).
-    static var configDir: String {
-        let home = ProcessInfo.processInfo.environment["HOME"]
-            ?? FileManager.default.homeDirectoryForCurrentUser.path
+    /// Resolves the current account home from the system account database
+    /// without consulting the inherited HOME environment. Installer-launched
+    /// apps can inherit a root or installer HOME; getpwuid_r(getuid()) is
+    /// thread-safe and independent of that environment.
+    private static func accountHome(for uid: uid_t) -> String? {
+        var bufferSize = sysconf(_SC_GETPW_R_SIZE_MAX)
+        if bufferSize <= 0 { bufferSize = 4096 }
+        var buffer = [CChar](repeating: 0, count: Int(bufferSize))
+        var pwd = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        let home: String? = buffer.withUnsafeMutableBufferPointer { buf -> String? in
+            let rc = getpwuid_r(uid, &pwd, buf.baseAddress, buf.count, &result)
+            guard rc == 0, result != nil, let dir = pwd.pw_dir else { return nil }
+            let value = String(cString: dir)
+            return value.isEmpty ? nil : value
+        }
+        return home
+    }
+
+    /// Chooses a non-empty non-root account home, falling back to the user
+    /// home supplied by FileManager in production. Splitting this from the
+    /// account lookup keeps resolution testable without live user state.
+    static func resolveHome(accountHome: String?, fallbackHome: String) -> String {
+        if let accountHome, !accountHome.isEmpty, accountHome != "/var/root" {
+            return accountHome
+        }
+        if !fallbackHome.isEmpty, fallbackHome != "/var/root" {
+            return fallbackHome
+        }
+        return FileManager.default.homeDirectoryForCurrentUser.path
+    }
+
+    static func configDir(accountHome: String?, fallbackHome: String) -> String {
+        let home = resolveHome(accountHome: accountHome, fallbackHome: fallbackHome)
         return (home as NSString).appendingPathComponent(".config/singctl")
     }
+
+    /// ~/.config/singctl — the daemon's config dir. Matches configDir() in
+    /// gui/bridge/daemon.go exactly (HOME-relative, no XDG_CONFIG_HOME override,
+    /// since the daemon itself pins HOME for the LaunchDaemon). The GUI resolves
+    /// this from the current account and ignores any installer-inherited HOME.
+    static let configDir: String = configDir(
+        accountHome: accountHome(for: getuid()),
+        fallbackHome: FileManager.default.homeDirectoryForCurrentUser.path
+    )
 
     private static var instancePath: String {
         (configDir as NSString).appendingPathComponent("instance.json")

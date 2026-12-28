@@ -95,7 +95,7 @@ fi
 if [ -d /Applications/Singctl.app ] && [ -n "$REAL_USER" ] && [ "$REAL_USER" != "root" ]; then
 	CONSOLE_UID="$(stat -f "%u" /dev/console 2>/dev/null || echo "")"
 	if [ -n "$CONSOLE_UID" ]; then
-		launchctl asuser "$CONSOLE_UID" sudo -u "$REAL_USER" open -a /Applications/Singctl.app 2>/dev/null || true
+		launchctl asuser "$CONSOLE_UID" sudo -H -u "$REAL_USER" /usr/bin/open --env "HOME=$REAL_HOME" -a /Applications/Singctl.app 2>/dev/null || true
 	fi
 fi
 

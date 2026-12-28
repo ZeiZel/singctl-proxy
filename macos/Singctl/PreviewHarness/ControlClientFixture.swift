@@ -97,6 +97,8 @@ struct ControlClientFixture {
             #"{"active":false,"fresh":false,"summary":{}}"#.utf8))
         precondition(!inactiveRouting.active && !inactiveRouting.fresh && inactiveRouting.summary == .empty)
 
+        testInstanceDiscoveryResolution()
+
         print("ControlClient fixture passed")
     }
 
@@ -361,6 +363,58 @@ struct ControlClientFixture {
             // Expected: UI suppresses this and does not show an error banner.
         } catch {
             preconditionFailure("unexpected cancelled error: \(error)")
+        }
+    }
+
+    static func testInstanceDiscoveryResolution() {
+        // Fake account/installer homes only: never inspect the live account DB.
+        precondition(
+            InstanceDiscovery.configDir(
+                accountHome: "/Users/fixture-login",
+                fallbackHome: "/var/root"
+            ) == "/Users/fixture-login/.config/singctl"
+        )
+        precondition(
+            InstanceDiscovery.configDir(
+                accountHome: "/Users/fixture-login",
+                fallbackHome: "/Users/fixture-installer"
+            ) == "/Users/fixture-login/.config/singctl"
+        )
+        precondition(
+            InstanceDiscovery.resolveHome(
+                accountHome: "",
+                fallbackHome: "/Users/fixture-fallback"
+            ) == "/Users/fixture-fallback"
+        )
+        precondition(
+            InstanceDiscovery.resolveHome(
+                accountHome: "/var/root",
+                fallbackHome: "/Users/fixture-fallback"
+            ) == "/Users/fixture-fallback"
+        )
+
+        let payload = #"{"pid":7,"mode":"off","log_path":"/tmp/singctl.log","control_socket":"/tmp/control.sock","started_at":"fixture-start"}"#
+        let omitted = try! JSONDecoder().decode(SingctlInstance.self, from: Data(payload.utf8))
+        precondition(omitted.clashAPIAddr.isEmpty && omitted.clashSecret.isEmpty)
+        precondition(omitted.pid == 7 && omitted.controlSocket == "/tmp/control.sock")
+        precondition(omitted.startedAt == "fixture-start")
+        let memberwise = SingctlInstance(
+            pid: 7, mode: "off", logPath: "/tmp/singctl.log",
+            controlSocket: "/tmp/control.sock", clashAPIAddr: "", clashSecret: "",
+            startedAt: "fixture-start"
+        )
+        precondition(memberwise == omitted)
+
+        for key in ["pid", "control_socket", "started_at"] {
+            let fields = [
+                "pid": "7",
+                "mode": "\"off\"",
+                "log_path": "\"/tmp/singctl.log\"",
+                "control_socket": "\"/tmp/control.sock\"",
+                "started_at": "\"fixture-start\""
+            ].filter { $0.key != key }.map { "\"\($0.key)\":\($0.value)" }.joined(separator: ",")
+            let invalid = Data("{\(fields)}".utf8)
+            precondition((try? JSONDecoder().decode(SingctlInstance.self, from: invalid)) == nil)
         }
     }
 
